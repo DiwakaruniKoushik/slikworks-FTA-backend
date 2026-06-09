@@ -13,7 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
 from app.db import connect_to_mongo, close_mongo_connection, get_database
-from app.api.v1 import analyses, architecture
+from app.api.v1 import analyses, architecture, hazards
 
 
 async def ensure_indexes():
@@ -59,6 +59,7 @@ app.add_middleware(
 # Routes
 app.include_router(analyses.router, prefix="/api/v1/fta", tags=["analyses"])
 app.include_router(architecture.router, prefix="/api/v1/fta", tags=["architecture"])
+app.include_router(hazards.router, prefix="/api/v1/fta", tags=["hazards"])
 
 
 @app.get("/health")
