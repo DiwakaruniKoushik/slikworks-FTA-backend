@@ -26,8 +26,8 @@ python -m uvicorn app.main:app --reload --port 5008
 - [x] **Step 1** — architecture component list (`fta_architecture`) + derived directed graph (`networkx`) + validation
 - [x] Analysis CRUD (`fta_analyses`)
 - [x] **Step 2** — HARA hazardous-event import (`fta_top_events`, direct shared-Mongo read, snapshot + dedup)
-- [ ] **Steps 3–4** — generation: parallel per-box AI → assemble `FaultTree` → persist (`fta_box_analyses`, `fta_trees`)
-- [ ] **Step 5** — Graphviz export endpoints (frontend renders via React Flow)
+- [x] **Steps 3–4** — generation: parallel per-box AI → assemble `FaultTree` → persist (`fta_box_analyses`, `fta_trees`); background job + status poll
+- [x] **Step 5** — tree get / edit (edits absolute) + Graphviz DOT/SVG export (frontend renders via React Flow)
 - [ ] **Step 6** — quantification (later)
 
 ## API (so far)
@@ -45,4 +45,8 @@ python -m uvicorn app.main:app --reload --port 5008
 | POST | `/api/v1/fta/analyses/{id}/top-events/from-hara` | snapshot-import selected hazardous events |
 | GET | `/api/v1/fta/analyses/{id}/top-events` | list imported top events |
 | DELETE | `/api/v1/fta/analyses/{id}/top-events/{top_event_id}` | remove an imported top event |
+| POST | `/api/v1/fta/analyses/{id}/generate` | start generation (background job) |
+| GET | `/api/v1/fta/analyses/{id}/generate/{job_id}` | generation job status |
+| GET/PUT | `/api/v1/fta/analyses/{id}/trees/{top_event_id}` | get / save (edit) the fault tree |
+| GET | `/api/v1/fta/analyses/{id}/trees/{top_event_id}/export.dot` (or `.svg`) | export |
 | GET | `/health` | health check |
