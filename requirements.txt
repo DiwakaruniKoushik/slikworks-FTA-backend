@@ -10,3 +10,4 @@ python-dotenv==1.0.1
 anthropic>=0.39.0
 python-multipart>=0.0.6
 networkx>=3.2
+graphviz>=0.20.3

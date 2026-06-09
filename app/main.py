@@ -13,7 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
 from app.db import connect_to_mongo, close_mongo_connection, get_database
-from app.api.v1 import analyses, architecture, hazards
+from app.api.v1 import analyses, architecture, hazards, generate, trees
 
 
 async def ensure_indexes():
@@ -27,6 +27,7 @@ async def ensure_indexes():
     )
     await db.fta_trees.create_index([("analysis_id", 1), ("top_event_id", 1)])
     await db.fta_box_analyses.create_index([("analysis_id", 1), ("top_event_id", 1)])
+    await db.fta_jobs.create_index("analysis_id")
     print("  MongoDB indexes ensured")
 
 
@@ -60,6 +61,8 @@ app.add_middleware(
 app.include_router(analyses.router, prefix="/api/v1/fta", tags=["analyses"])
 app.include_router(architecture.router, prefix="/api/v1/fta", tags=["architecture"])
 app.include_router(hazards.router, prefix="/api/v1/fta", tags=["hazards"])
+app.include_router(generate.router, prefix="/api/v1/fta", tags=["generate"])
+app.include_router(trees.router, prefix="/api/v1/fta", tags=["trees"])
 
 
 @app.get("/health")

@@ -25,7 +25,7 @@ python -m uvicorn app.main:app --reload --port 5008
 - [x] Scaffold — config · db · auth · main · collaboration webhook
 - [x] **Step 1** — architecture component list (`fta_architecture`) + derived directed graph (`networkx`) + validation
 - [x] Analysis CRUD (`fta_analyses`)
-- [ ] **Step 2** — HARA hazardous-event import (`fta_top_events`, direct shared-Mongo read)
+- [x] **Step 2** — HARA hazardous-event import (`fta_top_events`, direct shared-Mongo read, snapshot + dedup)
 - [ ] **Steps 3–4** — generation: parallel per-box AI → assemble `FaultTree` → persist (`fta_box_analyses`, `fta_trees`)
 - [ ] **Step 5** — Graphviz export endpoints (frontend renders via React Flow)
 - [ ] **Step 6** — quantification (later)
@@ -40,4 +40,9 @@ python -m uvicorn app.main:app --reload --port 5008
 | GET/PUT | `/api/v1/fta/analyses/{id}/architecture` | component list (+ derived graph) |
 | GET | `/api/v1/fta/analyses/{id}/architecture/graph` | derived graph + validation |
 | GET | `/api/v1/fta/component-types` | shared component-type catalog (dropdowns) |
+| GET | `/api/v1/fta/projects/{project_id}/hara-studies` | HARA studies to import from |
+| GET | `/api/v1/fta/analyses/{id}/top-events/available-from-hara/{hara_study_id}` | importable hazardous events |
+| POST | `/api/v1/fta/analyses/{id}/top-events/from-hara` | snapshot-import selected hazardous events |
+| GET | `/api/v1/fta/analyses/{id}/top-events` | list imported top events |
+| DELETE | `/api/v1/fta/analyses/{id}/top-events/{top_event_id}` | remove an imported top event |
 | GET | `/health` | health check |
