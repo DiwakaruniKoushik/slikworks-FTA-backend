@@ -272,7 +272,8 @@ def build_fault_tree(top_event, graph, components_by_id, fm_by_comp, analyses) -
                 be = nid("BE")
                 nodes[be] = {"id": be, "label": fm_name(cid, s.id), "kind": "basic_event",
                              "component_id": cid, "failure_mode_id": s.id,
-                             "confidence": s.confidence, "uncertain": s.uncertain, "children": []}
+                             "confidence": s.confidence, "uncertain": s.uncertain,
+                             "failure_rate": None, "diagnostic": None, "children": []}
                 nodes[ce]["children"].append(be)
 
         for ia in ba.input_analysis:
@@ -281,16 +282,36 @@ def build_fault_tree(top_event, graph, components_by_id, fm_by_comp, analyses) -
             nodes[se] = {"id": se, "label": f"Error in '{sname}'", "kind": "signal_error",
                          "gate": _gate(ia.gate), "children": []}
             nodes[box]["children"].append(se)
-            for s in ia.self_corruption.applicable_signal_faults:
-                be = nid("BE")
-                nodes[be] = {"id": be, "label": f"{sname}: {sf_name.get(s.id, s.id)}", "kind": "basic_event",
-                             "failure_mode_id": s.id, "confidence": s.confidence,
-                             "uncertain": s.uncertain, "children": []}
-                nodes[se]["children"].append(be)
-            if ia.propagation.propagates in ("yes", "uncertain"):
-                feeder = _feeder_of(graph, cid, sname)
-                if feeder and feeder in components_by_id:
-                    expand(feeder, se, path + [cid])
+
+            feeder = _feeder_of(graph, cid, sname)
+            faults = ia.self_corruption.applicable_signal_faults
+
+            # (a) internal signal faults grouped under a dedicated node
+            if faults:
+                is_comm = (
+                    components_by_id.get(cid, {}).get("type") == "Data transmission"
+                    or (feeder and components_by_id.get(feeder, {}).get("type") == "Data transmission")
+                )
+                internal = nid("SINT")
+                nodes[internal] = {
+                    "id": internal,
+                    "label": "Communication internal error" if is_comm else "Internal signal fault",
+                    "kind": "signal_internal",
+                    "gate": {"type": "OR"},
+                    "children": [],
+                }
+                nodes[se]["children"].append(internal)
+                for s in faults:
+                    be = nid("BE")
+                    nodes[be] = {"id": be, "label": f"{sname}: {sf_name.get(s.id, s.id)}",
+                                 "kind": "basic_event", "failure_mode_id": s.id,
+                                 "confidence": s.confidence, "uncertain": s.uncertain,
+                                 "failure_rate": None, "diagnostic": None, "children": []}
+                    nodes[internal]["children"].append(be)
+
+            # (b) propagation to the upstream feeder (sibling of the internal node)
+            if ia.propagation.propagates in ("yes", "uncertain") and feeder and feeder in components_by_id:
+                expand(feeder, se, path + [cid])
 
     sinks = [n for n in graph.nodes if graph.out_degree(n) == 0]
     seeds = sinks or list(graph.nodes)
