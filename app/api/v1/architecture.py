@@ -8,15 +8,17 @@ link are chosen from dropdowns. That list is stored verbatim (one doc per analys
 and the graph is derived on demand — no AI in this layer.
 """
 
+import base64
 from datetime import datetime, timezone
 from typing import List
 
-from bson import ObjectId
-from fastapi import APIRouter, Depends, HTTPException
+from bson import Binary, ObjectId
+from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile
 from pydantic import BaseModel, Field
 
 from app.auth import verify_supabase_token
 from app.db import get_database
+from app.services.architecture_extract import extract_architecture, resolve_to_components
 from app.services.graph import graph_summary
 from app.utils.webhook_helper import trigger_fta_update_webhook
 
@@ -110,6 +112,84 @@ async def get_graph(analysis_id: str, user: dict = Depends(verify_supabase_token
     doc = await db.fta_architecture.find_one({"analysis_id": analysis_id})
     components = doc.get("components", []) if doc else []
     return graph_summary(components)
+
+
+# ── AI first-pass: upload an architecture image, then extract the component list ──
+
+_ALLOWED_IMG = {"image/png", "image/jpeg", "image/gif", "image/webp"}
+_MAX_IMG_BYTES = 10 * 1024 * 1024  # 10 MB
+
+
+@router.post("/analyses/{analysis_id}/architecture/diagram")
+async def upload_diagram(
+    analysis_id: str,
+    file: UploadFile = File(...),
+    user: dict = Depends(verify_supabase_token),
+):
+    """Store the uploaded architecture image (one per analysis) for AI extraction + preview."""
+    if file.content_type not in _ALLOWED_IMG:
+        raise HTTPException(status_code=415, detail=f"Unsupported image type: {file.content_type}")
+    data = await file.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="Empty file")
+    if len(data) > _MAX_IMG_BYTES:
+        raise HTTPException(status_code=413, detail="Image too large (max 10 MB)")
+    db = await get_database()
+    analysis = await _load_analysis(db, analysis_id)
+    now = datetime.now(timezone.utc)
+    await db.fta_architecture.update_one(
+        {"analysis_id": analysis_id},
+        {
+            "$set": {
+                "analysis_id": analysis_id,
+                "project_id": analysis["project_id"],
+                "diagram_data": Binary(data),
+                "diagram_mime": file.content_type,
+                "diagram_size": len(data),
+                "diagram_uploaded_by": user["email"],
+                "diagram_uploaded_at": now,
+            },
+            "$setOnInsert": {"created_at": now},
+        },
+        upsert=True,
+    )
+    return {"ok": True, "mime": file.content_type, "size": len(data)}
+
+
+@router.get("/analyses/{analysis_id}/architecture/diagram")
+async def get_diagram(analysis_id: str, user: dict = Depends(verify_supabase_token)):
+    """Serve the stored architecture image bytes (used for preview + the Architecture pane)."""
+    db = await get_database()
+    await _load_analysis(db, analysis_id)
+    doc = await db.fta_architecture.find_one({"analysis_id": analysis_id})
+    if not doc or not doc.get("diagram_data"):
+        raise HTTPException(status_code=404, detail="No architecture diagram uploaded")
+    return Response(
+        content=bytes(doc["diagram_data"]),
+        media_type=doc.get("diagram_mime", "image/png"),
+    )
+
+
+@router.post("/analyses/{analysis_id}/architecture/extract")
+async def extract_from_diagram(analysis_id: str, user: dict = Depends(verify_supabase_token)):
+    """Vision first-pass over the uploaded diagram → resolved component list (NOT persisted)."""
+    db = await get_database()
+    await _load_analysis(db, analysis_id)
+    doc = await db.fta_architecture.find_one({"analysis_id": analysis_id})
+    if not doc or not doc.get("diagram_data"):
+        raise HTTPException(status_code=400, detail="Upload an architecture diagram first")
+    image_b64 = base64.b64encode(bytes(doc["diagram_data"])).decode()
+    media_type = doc.get("diagram_mime", "image/png")
+    type_names: List[str] = []
+    async for t in db.component_types.find({}, {"_id": 0, "typeName": 1}):
+        if t.get("typeName"):
+            type_names.append(t["typeName"])
+    try:
+        extracted = await extract_architecture(image_b64, media_type, type_names)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=f"AI extraction failed: {e}")
+    components = resolve_to_components(extracted, type_names)
+    return {"components": components, "graph": graph_summary(components)}
 
 
 @router.get("/component-types")
