@@ -153,6 +153,12 @@ async def upload_diagram(
         },
         upsert=True,
     )
+    await trigger_fta_update_webhook(
+        project_id=analysis["project_id"],
+        user_email=user["email"],
+        update_type="architecture",
+        analysis_id=analysis_id,
+    )
     return {"ok": True, "mime": file.content_type, "size": len(data)}
 
 
