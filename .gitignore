@@ -13,3 +13,7 @@ test_out_*
 
 # documentation — keep markdown (README, plans) out of the pushed repo
 *.md
+
+# local test scaffolding (not part of the service)
+analyze_test.py
+test_e2e_flow.py
