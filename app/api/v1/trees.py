@@ -17,6 +17,7 @@ from pydantic import BaseModel
 from app.auth import verify_supabase_token
 from app.db import get_database
 from app.services.graphviz_export import to_dot, to_svg
+from app.services.quantify import calculate_tree
 from app.utils.webhook_helper import trigger_fta_update_webhook
 
 router = APIRouter()
@@ -24,6 +25,11 @@ router = APIRouter()
 
 class SaveTreeRequest(BaseModel):
     tree: Dict[str, Any]
+
+
+class CalcRequest(BaseModel):
+    tree: Dict[str, Any]
+    t_hours: float = 8760.0
 
 
 async def _get_tree_doc(db, analysis_id: str, top_event_id: str) -> dict:
@@ -71,6 +77,17 @@ async def save_tree(
                 update_type="tree", analysis_id=analysis_id,
             )
     return {"tree": tree, "edited": True}
+
+
+@router.post("/analyses/{analysis_id}/trees/{top_event_id}/calculate")
+async def calculate(
+    analysis_id: str, top_event_id: str, data: CalcRequest,
+    user: dict = Depends(verify_supabase_token),
+):
+    """V1 quantification: (sent tree + mission time T) → per-node Q + top-event Q + system FIT."""
+    db = await get_database()
+    await _get_tree_doc(db, analysis_id, top_event_id)  # auth + existence
+    return calculate_tree(data.tree, data.t_hours)
 
 
 @router.get("/analyses/{analysis_id}/trees/{top_event_id}/export.dot")

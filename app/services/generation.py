@@ -75,7 +75,7 @@ def failure_modes_for(component: dict, catalog_map: Dict[str, list]) -> List[dic
 
 # ── AI output schema (BoxAnalysis) ─────────────────────────────────────────────
 class Gate(BaseModel):
-    type: str = "OR"  # OR | AND | VOTING | INHIBIT | PRIORITY_AND
+    type: str = "OR"  # AI emits OR | AND | PRIORITY_AND only; VOTING is user-set, INHIBIT removed
     confidence: float = 0.8
     rationale: str = ""
     k: Optional[int] = None
@@ -136,9 +136,8 @@ input signal the upstream feeder + a signal-fault catalog. Reason about THIS com
 2. PER INPUT SIGNAL: (a) from `signal_fault_modes` select corruptions of that signal that could contribute;
    (b) decide whether the problem can PROPAGATE from the upstream feeder (propagates = yes | no | uncertain).
 3. GATES: choose the gate that reflects what is NEEDED for the contribution — OR (any one suffices),
-   AND (several together), VOTING (k-of-n redundancy; set k and n), INHIBIT (only under a condition; set
-   condition), PRIORITY_AND (a specific order). Set node_gate (combining component-error + the inputs) and
-   every sub-gate.
+   AND (several together), or PRIORITY_AND (a specific order). Use ONLY these three gate types. Set
+   node_gate (combining component-error + the inputs) and every sub-gate.
 
 Bias toward RECALL: if unsure, INCLUDE the cause with uncertain=true and a low confidence — never silently
 drop a possible cause. Return ONLY ids that were provided. Give confidence in [0,1] and a one-line rationale.
@@ -196,7 +195,10 @@ def build_box_payload(graph, comp_id, components_by_id, fm_by_comp, hazard_ctx) 
 
 # ── deterministic assembler ─────────────────────────────────────────────────--
 def _gate(g) -> dict:
-    return g.model_dump(exclude_none=True) if hasattr(g, "model_dump") else dict(g or {"type": "OR"})
+    d = g.model_dump(exclude_none=True) if hasattr(g, "model_dump") else dict(g or {"type": "OR"})
+    if d.get("type") not in ("OR", "AND", "PRIORITY_AND"):
+        d = {"type": "OR"}  # INHIBIT/VOTING are user-set only — the AI must not emit them
+    return d
 
 
 def build_fault_tree(top_event, graph, components_by_id, fm_by_comp, analyses) -> dict:
