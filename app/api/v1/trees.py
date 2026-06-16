@@ -16,6 +16,7 @@ from pydantic import BaseModel
 
 from app.auth import verify_supabase_token
 from app.db import get_database
+from app.services.cutsets import enumerate_cut_sets
 from app.services.graphviz_export import to_dot, to_svg
 from app.services.quantify import calculate_tree
 from app.utils.webhook_helper import trigger_fta_update_webhook
@@ -30,6 +31,12 @@ class SaveTreeRequest(BaseModel):
 class CalcRequest(BaseModel):
     tree: Dict[str, Any]
     t_hours: float = 8760.0
+
+
+class CutSetRequest(BaseModel):
+    tree: Dict[str, Any]
+    t_hours: float = 8760.0
+    max_order: int = 4
 
 
 async def _get_tree_doc(db, analysis_id: str, top_event_id: str) -> dict:
@@ -88,6 +95,17 @@ async def calculate(
     db = await get_database()
     await _get_tree_doc(db, analysis_id, top_event_id)  # auth + existence
     return calculate_tree(data.tree, data.t_hours)
+
+
+@router.post("/analyses/{analysis_id}/trees/{top_event_id}/cutsets")
+async def cutsets(
+    analysis_id: str, top_event_id: str, data: CutSetRequest,
+    user: dict = Depends(verify_supabase_token),
+):
+    """Cut-set enumeration: (sent tree + T + max order) → ranked cut-set table."""
+    db = await get_database()
+    await _get_tree_doc(db, analysis_id, top_event_id)  # auth + existence
+    return enumerate_cut_sets(data.tree, data.t_hours, data.max_order)
 
 
 @router.get("/analyses/{analysis_id}/trees/{top_event_id}/export.dot")
