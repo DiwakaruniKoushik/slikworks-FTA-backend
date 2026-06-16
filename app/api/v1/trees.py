@@ -84,7 +84,7 @@ async def calculate(
     analysis_id: str, top_event_id: str, data: CalcRequest,
     user: dict = Depends(verify_supabase_token),
 ):
-    """V1 quantification: (sent tree + mission time T) → per-node Q + top-event Q + system FIT."""
+    """Exact BDD quantification: (sent tree + mission time T) → per-node Q + top-event Q + system FIT."""
     db = await get_database()
     await _get_tree_doc(db, analysis_id, top_event_id)  # auth + existence
     return calculate_tree(data.tree, data.t_hours)
