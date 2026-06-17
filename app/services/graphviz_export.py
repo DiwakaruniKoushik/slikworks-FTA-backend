@@ -3,12 +3,21 @@
 """
 FaultTree -> Graphviz DOT (pure Python, always available) and optional SVG
 (requires the Graphviz `dot` binary on PATH + the `graphviz` python package).
+
+Fill / shape / style are sourced from the SINGLE node-kind registry in
+`app.services.node_kinds` (NODE_KINDS) — there is no local color table here. This
+is the only consumer that switches on the *specific* intermediate-family kind, so
+it is the one the node-kind parity guard checks. `NODE_KINDS_CONSUMED` advertises
+which kinds this renderer can fill (it consumes the registry directly, so it is
+exactly the registry's kind set — parity is structurally guaranteed).
 """
 
-_FILL = {
-    "top": "#ffd9d2", "intermediate": "#d4e7ff", "component_error": "#fff2c4",
-    "signal_error": "#d6f5d6", "basic_event": "#ffffff", "reference": "#ececec",
-}
+from app.services.node_kinds import NODE_KINDS, fill_for, shape_for, style_for
+
+# The kinds this renderer can name. It drives fill/shape/style straight off the
+# registry, so it consumes every registered kind. The parity script asserts this
+# equals set(NODE_KINDS).
+NODE_KINDS_CONSUMED = set(NODE_KINDS)
 
 
 def _esc(s: str) -> str:
@@ -26,11 +35,12 @@ def to_dot(tree: dict) -> str:
     for nid, n in nodes.items():
         kind = n.get("kind", "intermediate")
         label = _esc(n.get("label", ""))
-        if kind == "basic_event":
-            lines.append(f'  "{nid}" [label="{label}", shape=circle, style=filled, fillcolor="#ffffff"];')
+        fill = fill_for(kind)
+        if shape_for(kind) == "circle":
+            lines.append(f'  "{nid}" [label="{label}", shape=circle, style=filled, fillcolor="{fill}"];')
         else:
-            style = "rounded,filled,dashed" if kind == "reference" else "rounded,filled"
-            lines.append(f'  "{nid}" [label="{label}", shape=box, style="{style}", fillcolor="{_FILL.get(kind, "#ffffff")}"];')
+            style = style_for(kind)
+            lines.append(f'  "{nid}" [label="{label}", shape=box, style="{style}", fillcolor="{fill}"];')
 
         kids = n.get("children") or []
         if kids:

@@ -257,6 +257,7 @@ def build_fault_tree(top_event: dict, graph: "nx.DiGraph",
         "gate": {"type": "OR"},
         "children": [],
         "asil": top_event.get("asil"),
+        "provenance": "ai",
     }
 
     sinks = sorted(n for n in graph.nodes if graph.out_degree(n) == 0)
@@ -279,6 +280,7 @@ def build_fault_tree(top_event: dict, graph: "nx.DiGraph",
                     "owner_id": owner,
                     "ref": evt_id(cid),  # STRING derived from cid — never a map lookup
                     "children": [],
+                    "provenance": "ai",
                 }
             # idempotent child link (a duplicate ref from the same owner collapses)
             kids = nodes[host_parent]["children"]
@@ -298,6 +300,7 @@ def build_fault_tree(top_event: dict, graph: "nx.DiGraph",
             "component_id": cid,
             "confidence": ba.overall_confidence if ba else None,
             "children": [],
+            "provenance": "ai",
         }
         nodes[host_parent]["children"].append(box)
         if not ba:
@@ -313,6 +316,7 @@ def build_fault_tree(top_event: dict, graph: "nx.DiGraph",
                 "component_id": cid,
                 "gate": _gate(ba.component_error.gate),
                 "children": [],
+                "provenance": "ai",
             }
             nodes[box]["children"].append(ce)
             for s in sorted(ba.component_error.applicable_failure_modes, key=lambda x: x.id):
@@ -329,6 +333,7 @@ def build_fault_tree(top_event: dict, graph: "nx.DiGraph",
                     "failure_rate": None,
                     "diagnostic": None,
                     "children": [],
+                    "provenance": "ai",
                 }
                 nodes[ce]["children"].append(be)
 
@@ -343,6 +348,7 @@ def build_fault_tree(top_event: dict, graph: "nx.DiGraph",
                 "signal_id": sigId,
                 "gate": _gate(ia.gate),
                 "children": [],
+                "provenance": "ai",
             }
             nodes[box]["children"].append(se)
 
@@ -362,6 +368,7 @@ def build_fault_tree(top_event: dict, graph: "nx.DiGraph",
                     "signal_id": sigId,
                     "gate": {"type": "OR"},
                     "children": [],
+                    "provenance": "ai",
                 }
                 nodes[se]["children"].append(internal)
                 for s in sorted(faults, key=lambda x: x.id):
@@ -379,6 +386,7 @@ def build_fault_tree(top_event: dict, graph: "nx.DiGraph",
                         "failure_rate": None,
                         "diagnostic": None,
                         "children": [],
+                        "provenance": "ai",
                     }
                     nodes[internal]["children"].append(be)
 
@@ -458,6 +466,13 @@ def merge_user_data(old_tree: dict, new_tree: dict) -> Tuple[dict, dict]:
         if old.get("label_custom"):
             node["label"] = old.get("label")
             node["label_custom"] = True
+            touched = True
+
+        # provenance — a SURVIVOR keeps its prior manual/edited provenance rather
+        # than being reset to the freshly-stamped "ai". Genuinely-new ids (handled
+        # in the `old is None` branch above) keep their fresh "ai".
+        if old.get("provenance") in ("manual", "edited"):
+            node["provenance"] = old.get("provenance")
             touched = True
 
         if touched:
