@@ -14,16 +14,35 @@ The assembler (`build_fault_tree`) is pure code — no AI, fully deterministic.
 
 import asyncio
 import json
-import re
 from datetime import datetime, timezone
-from typing import Dict, List, Optional
+from typing import Dict, List
 
 import anthropic
 import networkx as nx
-from pydantic import BaseModel, Field
 
 from app.config import settings
 from app.services.graph import build_graph
+
+# The pure substrate (id helpers, deterministic assembler, merge/diff/integrity,
+# the AI-output pydantic models, the signal-fault catalog, _gate, _feeder_of) lives
+# in assemble.py so it can be imported WITHOUT the anthropic SDK. Re-export the names
+# the rest of the codebase imports from here (e.g. generate.py keeps working).
+from app.services.assemble import (  # noqa: F401  (re-exported)
+    DEFAULT_FAILURE_MODES,
+    SIGNAL_FAULT_CATALOG,
+    BoxAnalysis,
+    ComponentError,
+    Gate,
+    InputAnalysis,
+    Propagation,
+    Selected,
+    SelfCorruption,
+    _feeder_of,
+    _gate,
+    _slug,
+    build_fault_tree,
+    failure_modes_for,
+)
 
 _aclient = (
     anthropic.AsyncAnthropic(api_key=settings.ANTHROPIC_API_KEY)
@@ -31,94 +50,6 @@ _aclient = (
     else None
 )
 _MAX_CONCURRENCY = 6
-
-
-# ── catalogs ──────────────────────────────────────────────────────────────────
-SIGNAL_FAULT_CATALOG = [
-    {"id": "sf_loss", "name": "loss of signal"},
-    {"id": "sf_stuck", "name": "stuck / frozen value"},
-    {"id": "sf_offset", "name": "offset / drift"},
-    {"id": "sf_noise", "name": "noise / EMI"},
-    {"id": "sf_range", "name": "out of range"},
-    {"id": "sf_delay", "name": "excessive delay"},
-    {"id": "sf_short", "name": "short to power / ground"},
-    {"id": "sf_open", "name": "open circuit / disconnect"},
-]
-DEFAULT_FAILURE_MODES = [
-    {"id": "fm_loss", "name": "no output (loss of function)"},
-    {"id": "fm_err", "name": "incorrect output (erroneous function)"},
-    {"id": "fm_excess", "name": "out-of-range / excessive output"},
-    {"id": "fm_interm", "name": "intermittent output"},
-    {"id": "fm_stuck", "name": "stuck / frozen output"},
-    {"id": "fm_delay", "name": "delayed output"},
-]
-
-
-def _slug(s: str) -> str:
-    return "fm_" + re.sub(r"[^a-z0-9]+", "_", (s or "").lower()).strip("_")[:40]
-
-
-def failure_modes_for(component: dict, catalog_map: Dict[str, list]) -> List[dict]:
-    """A component's candidate failure modes — from the shared catalog if its type
-    matches, else a generic default set. Always returns a non-empty list."""
-    fms = catalog_map.get((component.get("type") or "").strip())
-    out: List[dict] = []
-    for fm in fms or []:
-        if isinstance(fm, str):
-            out.append({"id": _slug(fm), "name": fm})
-        elif isinstance(fm, dict):
-            name = fm.get("name") or fm.get("failureMode") or fm.get("mode") or fm.get("description")
-            if name:
-                out.append({"id": str(fm.get("id") or fm.get("_id") or _slug(name)), "name": str(name)})
-    return out or [dict(m) for m in DEFAULT_FAILURE_MODES]
-
-
-# ── AI output schema (BoxAnalysis) ─────────────────────────────────────────────
-class Gate(BaseModel):
-    type: str = "OR"  # AI emits OR | AND | PRIORITY_AND only; VOTING is user-set, INHIBIT removed
-    confidence: float = 0.8
-    rationale: str = ""
-    k: Optional[int] = None
-    n: Optional[int] = None
-    condition: Optional[str] = None
-
-
-class Selected(BaseModel):
-    id: str
-    confidence: float = 0.7
-    rationale: str = ""
-    uncertain: bool = False
-
-
-class ComponentError(BaseModel):
-    applicable_failure_modes: List[Selected] = Field(default_factory=list)
-    gate: Gate = Field(default_factory=Gate)
-
-
-class SelfCorruption(BaseModel):
-    applicable_signal_faults: List[Selected] = Field(default_factory=list)
-    gate: Gate = Field(default_factory=Gate)
-
-
-class Propagation(BaseModel):
-    propagates: str = "no"  # yes | no | uncertain
-    confidence: float = 0.5
-    rationale: str = ""
-
-
-class InputAnalysis(BaseModel):
-    signal_id: str
-    self_corruption: SelfCorruption = Field(default_factory=SelfCorruption)
-    propagation: Propagation = Field(default_factory=Propagation)
-    gate: Gate = Field(default_factory=Gate)
-
-
-class BoxAnalysis(BaseModel):
-    node_gate: Gate = Field(default_factory=Gate)
-    component_error: ComponentError = Field(default_factory=ComponentError)
-    input_analysis: List[InputAnalysis] = Field(default_factory=list)
-    overall_confidence: float = 0.7
-    notes: str = ""
 
 
 _TOOL = {
@@ -163,13 +94,8 @@ async def analyze_box(payload: dict) -> BoxAnalysis:
 
 
 # ── graph helpers ───────────────────────────────────────────────────────────--
-def _feeder_of(graph: nx.DiGraph, comp_id: str, signal_name) -> Optional[str]:
-    """The graph predecessor that feeds `comp_id` via the given signal name."""
-    for pred in graph.predecessors(comp_id):
-        if graph.get_edge_data(pred, comp_id, default={}).get("signal") == signal_name:
-            return pred
-    preds = list(graph.predecessors(comp_id))
-    return preds[0] if preds else None
+# _feeder_of lives in assemble.py (imported above) so the assembler and the
+# payload builder share one implementation.
 
 
 def build_box_payload(graph, comp_id, components_by_id, fm_by_comp, hazard_ctx) -> dict:
@@ -194,133 +120,10 @@ def build_box_payload(graph, comp_id, components_by_id, fm_by_comp, hazard_ctx) 
 
 
 # ── deterministic assembler ─────────────────────────────────────────────────--
-def _gate(g) -> dict:
-    d = g.model_dump(exclude_none=True) if hasattr(g, "model_dump") else dict(g or {"type": "OR"})
-    if d.get("type") not in ("OR", "AND", "PRIORITY_AND"):
-        d = {"type": "OR"}  # INHIBIT/VOTING are user-set only — the AI must not emit them
-    return d
-
-
-def build_fault_tree(top_event, graph, components_by_id, fm_by_comp, analyses) -> dict:
-    """Pure transform: per-box verdicts + the graph → one FaultTree { top_event_id, nodes }."""
-    nodes: Dict[str, dict] = {}
-    counter = [0]
-
-    def nid(p):
-        counter[0] += 1
-        return f"{p}{counter[0]:04d}"
-
-    def name(cid):
-        return components_by_id.get(cid, {}).get("name", cid)
-
-    def fm_name(cid, fid):
-        for fm in fm_by_comp.get(cid, []):
-            if fm["id"] == fid:
-                return fm["name"]
-        return fid
-
-    sf_name = {s["id"]: s["name"] for s in SIGNAL_FAULT_CATALOG}
-    sig_name = {
-        cid: {i.get("id"): i.get("name", "") for i in (components_by_id[cid].get("inputs", []) or [])}
-        for cid in components_by_id
-    }
-
-    top_id = str(top_event["_id"])
-    nodes[top_id] = {
-        "id": top_id,
-        "label": top_event.get("hazardous_event") or "Hazard",
-        "kind": "top",
-        "gate": {"type": "OR"},
-        "children": [],
-        "asil": top_event.get("asil"),
-    }
-
-    done: Dict[str, str] = {}
-
-    def expand(cid, parent_id, path):
-        if cid in path:  # loop closes → reference
-            r = nid("REF")
-            nodes[r] = {"id": r, "label": f"loop -> {name(cid)}", "kind": "reference",
-                        "children": [], "ref": done.get(cid), "component_id": cid}
-            nodes[parent_id]["children"].append(r)
-            return
-        if cid in done:  # shared cause → reference
-            r = nid("REF")
-            nodes[r] = {"id": r, "label": f"shared -> {name(cid)}", "kind": "reference",
-                        "children": [], "ref": done[cid], "component_id": cid}
-            nodes[parent_id]["children"].append(r)
-            return
-
-        ba: Optional[BoxAnalysis] = analyses.get(cid)
-        box = nid("EVT")
-        nodes[box] = {
-            "id": box, "label": name(cid), "kind": "intermediate",
-            "gate": _gate(ba.node_gate) if ba else {"type": "OR"},
-            "component_id": cid,
-            "confidence": ba.overall_confidence if ba else None,
-            "children": [],
-        }
-        nodes[parent_id]["children"].append(box)
-        done[cid] = box
-        if not ba:
-            return
-
-        if ba.component_error.applicable_failure_modes:
-            ce = nid("CE")
-            nodes[ce] = {"id": ce, "label": f"Error in {name(cid)}", "kind": "component_error",
-                         "gate": _gate(ba.component_error.gate), "children": []}
-            nodes[box]["children"].append(ce)
-            for s in ba.component_error.applicable_failure_modes:
-                be = nid("BE")
-                nodes[be] = {"id": be, "label": fm_name(cid, s.id), "kind": "basic_event",
-                             "component_id": cid, "failure_mode_id": s.id,
-                             "confidence": s.confidence, "uncertain": s.uncertain,
-                             "failure_rate": None, "diagnostic": None, "children": []}
-                nodes[ce]["children"].append(be)
-
-        for ia in ba.input_analysis:
-            sname = sig_name.get(cid, {}).get(ia.signal_id, ia.signal_id)
-            se = nid("SIG")
-            nodes[se] = {"id": se, "label": f"Error in '{sname}'", "kind": "signal_error",
-                         "gate": _gate(ia.gate), "children": []}
-            nodes[box]["children"].append(se)
-
-            feeder = _feeder_of(graph, cid, sname)
-            faults = ia.self_corruption.applicable_signal_faults
-
-            # (a) internal signal faults grouped under a dedicated node
-            if faults:
-                is_comm = (
-                    components_by_id.get(cid, {}).get("type") == "Data transmission"
-                    or (feeder and components_by_id.get(feeder, {}).get("type") == "Data transmission")
-                )
-                internal = nid("SINT")
-                nodes[internal] = {
-                    "id": internal,
-                    "label": "Communication internal error" if is_comm else "Internal signal fault",
-                    "kind": "signal_internal",
-                    "gate": {"type": "OR"},
-                    "children": [],
-                }
-                nodes[se]["children"].append(internal)
-                for s in faults:
-                    be = nid("BE")
-                    nodes[be] = {"id": be, "label": f"{sname}: {sf_name.get(s.id, s.id)}",
-                                 "kind": "basic_event", "failure_mode_id": s.id,
-                                 "confidence": s.confidence, "uncertain": s.uncertain,
-                                 "failure_rate": None, "diagnostic": None, "children": []}
-                    nodes[internal]["children"].append(be)
-
-            # (b) propagation to the upstream feeder (sibling of the internal node)
-            if ia.propagation.propagates in ("yes", "uncertain") and feeder and feeder in components_by_id:
-                expand(feeder, se, path + [cid])
-
-    sinks = [n for n in graph.nodes if graph.out_degree(n) == 0]
-    seeds = sinks or list(graph.nodes)
-    for s in seeds:
-        expand(s, top_id, [])
-
-    return {"top_event_id": top_id, "nodes": nodes}
+# build_fault_tree (and _gate) live in assemble.py and are imported/re-exported at
+# the top of this module — keeping `from app.services.generation import
+# build_fault_tree` working for generate.py while the implementation stays
+# anthropic-free and unit-testable.
 
 
 # ── orchestration ───────────────────────────────────────────────────────────--
