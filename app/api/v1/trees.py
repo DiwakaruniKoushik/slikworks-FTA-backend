@@ -23,6 +23,7 @@ from pydantic import BaseModel
 from app.auth import verify_supabase_token
 from app.db import get_database
 from app.services.arch_diff import arch_revision
+from app.services.audit import list_changes, record_change
 from app.services.assemble import failure_modes_for
 from app.services.cutsets import enumerate_cut_sets
 from app.services.generation import _load_fm_catalog
@@ -92,6 +93,18 @@ def _draft_summary(draft_doc: Optional[dict]) -> Optional[dict]:
     }
 
 
+def _diff_summary(diff: Optional[dict]) -> Optional[dict]:
+    """Compact {added, removed, changed} counts from a regen diff, for the audit
+    trail. Defensive: a None/missing diff or missing key never throws."""
+    if not diff:
+        return None
+    return {
+        "added": len(diff.get("added") or []),
+        "removed": len(diff.get("removed") or []),
+        "changed": len(diff.get("changed") or []),
+    }
+
+
 @router.get("/analyses/{analysis_id}/trees/{top_event_id}")
 async def get_tree(analysis_id: str, top_event_id: str, user: dict = Depends(verify_supabase_token)):
     db = await get_database()
@@ -125,7 +138,7 @@ async def save_tree(
     the write is unconditional (lost-update risk accepted).
     """
     db = await get_database()
-    await _get_tree_doc(db, analysis_id, top_event_id)
+    existing = await _get_tree_doc(db, analysis_id, top_event_id)
     tree = data.tree
     now = datetime.now(timezone.utc)
     set_fields = {
@@ -144,6 +157,17 @@ async def save_tree(
         if result.matched_count == 0:
             raise HTTPException(status_code=409, detail="stale - reload")
         new_rev = data.base_rev + 1
+
+    await record_change(
+        db,
+        action="save_tree",
+        analysis_id=analysis_id,
+        top_event_id=top_event_id,
+        project_id=existing.get("project_id"),
+        actor=user["email"],
+        rev_before=existing.get("rev"),
+        rev_after=new_rev,
+    )
 
     if ObjectId.is_valid(top_event_id):
         te = await db.fta_top_events.find_one({"_id": ObjectId(top_event_id)})
@@ -201,6 +225,18 @@ async def regenerate(
     # analysis["_regen_actor"]).
     analysis = {**analysis, "_regen_actor": user["email"]}
     result = await regenerate_top_event(db, analysis, components, top_event, fm_by_comp)
+    await record_change(
+        db,
+        action="regen_propose",
+        analysis_id=analysis_id,
+        top_event_id=top_event_id,
+        project_id=analysis.get("project_id"),
+        actor=user["email"],
+        rev_after=result.get("rev"),
+        draft_id=result.get("draft_id"),
+        summary=_diff_summary(result.get("diff")),
+        partial=result.get("partial"),
+    )
     return {
         "draft_id": result["draft_id"],
         "rev": result["rev"],
@@ -272,6 +308,20 @@ async def regenerate_accept(
         {"analysis_id": analysis_id, "top_event_id": top_event_id}
     )
     new_rev = (fresh or {}).get("rev", 1)
+    # audit ONLY on a successful promotion (never on the 409 stale path above).
+    await record_change(
+        db,
+        action="regen_accept",
+        analysis_id=analysis_id,
+        top_event_id=top_event_id,
+        project_id=doc.get("project_id"),
+        actor=user["email"],
+        rev_before=doc.get("rev"),  # true prior rev (doc read pre-CAS); base_rev may be None on an unconditional accept
+        rev_after=new_rev,
+        draft_id=data.draft_id,
+        forced=bool(data.force),
+        partial=bool(draft_doc.get("partial")),
+    )
 
     if ObjectId.is_valid(top_event_id):
         te = await db.fta_top_events.find_one({"_id": ObjectId(top_event_id)})
@@ -289,12 +339,35 @@ async def regenerate_reject(
 ):
     """Discard the proposed draft. The live tree is untouched. Idempotent."""
     db = await get_database()
-    await _get_tree_doc(db, analysis_id, top_event_id)
+    doc = await _get_tree_doc(db, analysis_id, top_event_id)
+    # capture the draft id BEFORE clearing it so the audit row records WHICH draft
+    # was rejected (None when there was no pending draft — reject is idempotent).
+    draft = doc.get("draft") or {}
+    rejected_draft_id = draft.get("draft_id")
     await db.fta_trees.update_one(
         {"analysis_id": analysis_id, "top_event_id": top_event_id},
         {"$set": {"draft": None}},
     )
+    await record_change(
+        db,
+        action="regen_reject",
+        analysis_id=analysis_id,
+        top_event_id=top_event_id,
+        project_id=doc.get("project_id"),
+        actor=user["email"],
+        draft_id=rejected_draft_id,
+    )
     return {"ok": True}
+
+
+@router.get("/analyses/{analysis_id}/trees/{top_event_id}/audit")
+async def tree_audit(
+    analysis_id: str, top_event_id: str, user: dict = Depends(verify_supabase_token)
+):
+    """The append-only change log for one fault tree, newest-first (ISO 26262 evidence)."""
+    db = await get_database()
+    await _get_tree_doc(db, analysis_id, top_event_id)  # auth + existence
+    return {"changes": await list_changes(db, analysis_id, top_event_id)}
 
 
 @router.post("/analyses/{analysis_id}/trees/{top_event_id}/calculate")
