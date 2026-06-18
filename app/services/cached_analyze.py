@@ -37,10 +37,16 @@ failure is Chunk H). Because put_piece runs only AFTER the primitive returns, a 
 primitive NEVER writes a STATUS_OK row.
 """
 
+import asyncio
 from typing import Optional
 
-from app.services.assemble import ComponentError, InputAnalysis
-from app.services.generation import emit_component_error, emit_input_analysis
+from app.services.assemble import BoxAnalysis, ComponentError, InputAnalysis, SIGNAL_FAULT_CATALOG
+from app.services.generation import (
+    _mean_conf,
+    derive_node_gate,
+    emit_component_error,
+    emit_input_analysis,
+)
 from app.services.piece_cache import (
     KIND_COMPONENT_ERROR,
     KIND_INPUT_ANALYSIS,
@@ -108,3 +114,61 @@ async def cached_input_analysis(db, analysis_id: str, top_event_id: str,
     ia = await emit_input_analysis(component, input_signal, hazard_ctx)
     await put_piece(db, key, fp, ia.model_dump(), status=STATUS_OK)
     return ia
+
+
+async def cached_analyze_box(db, analysis_id: str, top_event_id: str, payload: dict) -> BoxAnalysis:
+    """Cache-backed equivalent of generation.analyze_box — the per-piece composition that
+    POPULATES the cache on first generate and REUSES it on regenerate.
+
+    Same shape + node_gate policy as analyze_box (the non-cached oracle): it fires the
+    yellow (component_error) + one green (input_analysis) per input CONCURRENTLY, derives
+    the deterministic OR node_gate, and assembles the SAME BoxAnalysis the holistic call
+    returns — so the assembled tree is field-for-field equivalent and the §5.4
+    full-vs-incremental oracle holds. The ONLY difference is that each piece goes through
+    the per-piece CACHE: an UNCHANGED box (every fingerprint matches) is a 0-AI cache hit,
+    and a box whose AI input moved (fingerprint changed) re-runs only the affected pieces.
+
+    `payload` is exactly the dict build_box_payload produces:
+        {component, problem, component_failure_modes, inputs:[{signal_id, signal_name,
+         from_component_id, from_component_name, signal_fault_modes}], hazard_context}.
+
+    FEEDER CONSISTENCY (Chunk-D carry-forward): build_box_payload sets each input's
+    from_component_id/from_component_name via the SAME _feeder_of resolution it uses to
+    populate the AI payload, and here `feeder` is derived from exactly those two fields —
+    so the feeder HASHED by cached_input_analysis is the feeder the AI actually sees (no
+    drift).
+
+    Concurrent cached_* calls touch DISTINCT cache keys (the yellow key has piece_kind
+    component_error/piece_key ""; each green key carries its own signal_id), so the
+    asyncio.gather is safe.
+    """
+    comp = payload["component"]
+    hz = payload["hazard_context"]
+    fms = payload["component_failure_modes"]
+    inputs = payload.get("inputs", []) or []
+
+    ce = await cached_component_error(db, analysis_id, top_event_id, comp, fms, hz)
+    ias = await asyncio.gather(*[
+        cached_input_analysis(
+            db, analysis_id, top_event_id, comp,
+            {
+                "signal_id": i["signal_id"],
+                "signal_name": i.get("signal_name", ""),
+                "from_component_id": i.get("from_component_id"),
+                "from_component_name": i.get("from_component_name"),
+                "signal_fault_modes": i.get("signal_fault_modes", SIGNAL_FAULT_CATALOG),
+            },
+            {"id": i.get("from_component_id"), "name": i.get("from_component_name")},
+            hz,
+        )
+        for i in inputs
+    ])
+
+    ng = derive_node_gate(bool(ce.applicable_failure_modes), [ia.signal_id for ia in ias])
+    return BoxAnalysis(
+        node_gate=ng,
+        component_error=ce,
+        input_analysis=list(ias),
+        overall_confidence=_mean_conf(ce, ias),
+        notes="",
+    )

@@ -385,10 +385,27 @@ async def _load_fm_catalog(db) -> Dict[str, list]:
     return out
 
 
-async def generate_for_top_event(db, analysis: dict, components: List[dict], top_event: dict) -> dict:
-    """Generate + persist the fault tree for ONE hazardous event."""
+async def generate_for_top_event(db, analysis: dict, components: List[dict], top_event: dict,
+                                 box_analyzer=None) -> dict:
+    """Generate + persist the fault tree for ONE hazardous event.
+
+    Each box is analysed through the per-piece CACHE (cached_analyze_box) by default, so
+    this first generate POPULATES fta_piece_cache — a later regenerate over an unchanged
+    box is then a 0-AI cache hit and only boxes whose AI inputs moved re-run the AI.
+
+    `box_analyzer` is injectable for tests (a fake that takes the build_box_payload dict).
+    When None, the default cache-backed analyzer (cached_analyze_box bound to this db +
+    analysis + top event) is used. The cache-backed path is deferred-imported here to keep
+    cached_analyze.py's one-way import (it imports FROM generation, so generation must not
+    import it at module load — no cycle)."""
     analysis_id = str(analysis["_id"])
     top_id = str(top_event["_id"])
+
+    if box_analyzer is None:
+        from app.services.cached_analyze import cached_analyze_box
+
+        async def box_analyzer(payload):  # noqa: F811  (default cache-backed analyzer)
+            return await cached_analyze_box(db, analysis_id, top_id, payload)
     components_by_id = {c["id"]: c for c in components}
     graph = build_graph(components)
 
@@ -415,7 +432,9 @@ async def generate_for_top_event(db, analysis: dict, components: List[dict], top
     async def _one(cid):
         async with sem:
             try:
-                ba = await analyze_box(build_box_payload(graph, cid, components_by_id, fm_by_comp, hazard_ctx))
+                ba = await box_analyzer(build_box_payload(graph, cid, components_by_id, fm_by_comp, hazard_ctx))
+                if not isinstance(ba, BoxAnalysis):
+                    ba = BoxAnalysis.model_validate(ba)
                 return cid, ba
             except Exception:
                 return cid, None

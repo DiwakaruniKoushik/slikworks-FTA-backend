@@ -71,15 +71,39 @@ async def regenerate_top_event(
     top_event: dict,
     fm_by_comp: Dict[str, list],
     analyzer: Callable = analyze_box,
+    use_cache: bool = True,
 ) -> dict:
     """Recompute the fault tree for ONE top event and store it as a DRAFT.
 
     NEVER mutates the live `tree` and NEVER bumps `rev`. Returns {draft, diff,
-    merge_report, drift, partial, draft_id, rev}. `analyzer` is injectable (fake in
-    tests, real `analyze_box` in prod).
+    merge_report, drift, partial, draft_id, rev}.
+
+    INCREMENTAL BY CACHE (the P2 pivot): by default (`use_cache=True` AND `analyzer` left
+    at its `analyze_box` default) each box is analysed through the per-piece CACHE via
+    `cached_analyze_box`. Because `generate_for_top_event` populated the cache on the first
+    generate, an UNCHANGED box (every per-piece fingerprint matches) is a 0-AI cache HIT
+    and only a box whose AI input moved (fingerprint changed) re-runs the AI. This IS a
+    smart FULL regen (re-run the deterministic assembler over the current architecture,
+    analysing each box), so the result EQUALS a full rebuild — the §5.4 oracle holds by
+    construction — but it is cheap because unchanged boxes pay no AI.
+
+    `analyzer` stays injectable and ALWAYS wins when overridden: tests pass a fake (the
+    in-memory hermetic path) and `use_cache=False` (or passing the non-cached `analyze_box`
+    explicitly while disabling cache) selects the non-cached oracle reference. The holistic
+    single-call fallback (`analyze_box_holistic`) is untouched.
     """
     analysis_id = str(analysis["_id"])
     top_id = str(top_event["_id"])
+
+    # Bind the cache-backed analyzer only when the caller left `analyzer` at its default
+    # AND opted into caching — an explicit fake/oracle analyzer is honoured verbatim.
+    # Deferred import keeps cached_analyze.py's one-way import (it imports FROM generation
+    # / assemble; regen_service importing it at function scope introduces no cycle).
+    if use_cache and analyzer is analyze_box:
+        from app.services.cached_analyze import cached_analyze_box
+
+        async def analyzer(payload):  # noqa: F811  (default cache-backed analyzer)
+            return await cached_analyze_box(db, analysis_id, top_id, payload)
 
     # 1) load the current LIVE tree (None == never built → first-build path in core)
     existing = await db.fta_trees.find_one(
