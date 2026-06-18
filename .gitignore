@@ -17,3 +17,6 @@ test_out_*
 # local test scaffolding (not part of the service)
 analyze_test.py
 test_e2e_flow.py
+
+# local env backups (hold secrets) - never commit
+*.bak
