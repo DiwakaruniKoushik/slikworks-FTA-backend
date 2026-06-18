@@ -81,6 +81,11 @@ class Gate(BaseModel):
     k: Optional[int] = None
     n: Optional[int] = None
     condition: Optional[str] = None
+    # Recorded ONLY for an AI-derived AND/PRIORITY_AND node_gate (P2-T2, §3): the child
+    # set the AI claims must co-occur, so a reviewer can see WHY the gate is not OR. None
+    # (the default for every OR gate) is excluded by _gate()'s exclude_none dump, so it
+    # never appears on an OR node and never perturbs the assembled-tree byte-equality.
+    justifying_children: Optional[List[str]] = None
 
 
 class Selected(BaseModel):

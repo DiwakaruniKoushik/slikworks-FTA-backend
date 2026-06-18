@@ -15,7 +15,7 @@ The assembler (`build_fault_tree`) is pure code — no AI, fully deterministic.
 import asyncio
 import json
 from datetime import datetime, timezone
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 import anthropic
 import networkx as nx
@@ -234,6 +234,39 @@ async def emit_node_gate(component: dict, component_error: ComponentError,
     return await _call_tool(_TOOL_NG, SYSTEM_PROMPT_NG, payload, Gate)
 
 
+def derive_node_gate(has_component_error: bool, input_signal_ids: list,
+                     ai_gate: Optional[Gate] = None) -> Gate:
+    """The node_gate POLICY (P2-T2, design §3) — a PURE function, no AI call.
+
+    DEFAULT (ai_gate is None): return the deterministic, conservative {"type":"OR"}.
+    For a safety tree OR is the safe top gate (any one child suffices) and is exactly
+    what build_fault_tree already emits for an OR node_gate — so the default path pays
+    ZERO node_gate AI calls. This is the SAME policy on both the full-regen
+    (analyze_box) and the incremental paths, so the §5.4 oracle tree_diff(full,
+    incremental) stays empty.
+
+    AI MODE (ai_gate given, opt-in): run the AI gate through assemble._gate() so it can
+    only become OR / AND / PRIORITY_AND — a stray VOTING/INHIBIT (a user-gate type the
+    AI must NEVER emit) collapses to OR. If it coerces to AND or PRIORITY_AND, record
+    the justifying child set (the children the AI claims must co-occur) on
+    Gate.justifying_children so a reviewer can see why it is not OR. If it coerces back
+    to OR, it is treated as the default (no justification recorded).
+
+    This function only PRODUCES the OR/AI gate SUGGESTION. It NEVER touches or coerces a
+    USER gate (VOTING/INHIBIT) — the "never overwrite a user gate" + gate-revert `~`
+    diff row are SPLICE-time concerns (Chunk G, via merge_user_data's overlay)."""
+    if ai_gate is None:
+        return Gate(type="OR")
+
+    coerced = _gate(ai_gate)  # -> {"type": OR|AND|PRIORITY_AND, ...}; VOTING/INHIBIT -> OR
+    gate = Gate.model_validate(coerced)
+    if gate.type in ("AND", "PRIORITY_AND"):
+        justifying = ["component_error"] if has_component_error else []
+        justifying.extend(input_signal_ids)
+        gate.justifying_children = justifying
+    return gate
+
+
 # ── holistic fallback (single call) — retained verbatim ──────────────────────--
 async def analyze_box_holistic(payload: dict) -> BoxAnalysis:
     """One AI call for one box → the validated BoxAnalysis (forced tool-use).
@@ -253,13 +286,24 @@ def _mean_conf(component_error: ComponentError, inputs_analysis: list) -> float:
     return sum(confs) / len(confs) if confs else 0.7
 
 
-async def analyze_box(payload: dict) -> BoxAnalysis:
+async def analyze_box(payload: dict, use_gate_ai: bool = False) -> BoxAnalysis:
     """Per-piece composition (the default path) → the validated BoxAnalysis.
 
-    Fires emit_component_error + one emit_input_analysis per input + emit_node_gate
-    concurrently (asyncio.gather), then assembles the SAME BoxAnalysis the holistic
-    call returns (component_error, inputs[InputAnalysis], node_gate). Field-for-field
-    equivalent to the holistic shape, so build_fault_tree + every model stay UNTOUCHED.
+    Fires emit_component_error + one emit_input_analysis per input concurrently
+    (asyncio.gather), then assembles the SAME BoxAnalysis the holistic call returns
+    (component_error, inputs[InputAnalysis], node_gate). Field-for-field equivalent to
+    the holistic shape, so build_fault_tree + every model stay UNTOUCHED.
+
+    node_gate POLICY (P2-T2, §3): by DEFAULT node_gate = derive_node_gate(...) = OR,
+    derived DETERMINISTICALLY with NO emit_node_gate AI round-trip — the conservative
+    safe top gate for a safety tree, and exactly what build_fault_tree emits for an OR
+    node_gate. This closes the Chunk-A reviewer minor (every box used to pay an extra
+    node_gate AI call) and is the SAME policy the incremental path applies, so the §5.4
+    oracle holds. `use_gate_ai=True` is the OPT-IN gate-AI mode (defaulted OFF, for a
+    future gate-AI mode): it consults emit_node_gate and feeds that AI gate through
+    derive_node_gate (which coerces to OR/AND/PRIORITY_AND only). emit_node_gate is kept
+    available for that path — analyze_box_holistic still carries the holistic AI gate as
+    a fallback.
 
     The holistic single-call path remains available as analyze_box_holistic."""
     comp = payload["component"]
@@ -282,7 +326,13 @@ async def analyze_box(payload: dict) -> BoxAnalysis:
     ]
     component_error, *input_analysis = await asyncio.gather(ce_task, *ia_tasks)
 
-    node_gate = await emit_node_gate(comp, component_error, input_analysis, hz)
+    has_component_error = bool(component_error.applicable_failure_modes)
+    input_signal_ids = [ia.signal_id for ia in input_analysis]
+    if use_gate_ai:
+        ai_gate = await emit_node_gate(comp, component_error, input_analysis, hz)
+        node_gate = derive_node_gate(has_component_error, input_signal_ids, ai_gate)
+    else:
+        node_gate = derive_node_gate(has_component_error, input_signal_ids)
 
     return BoxAnalysis(
         node_gate=node_gate,
