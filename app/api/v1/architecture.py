@@ -10,7 +10,7 @@ and the graph is derived on demand — no AI in this layer.
 
 import base64
 from datetime import datetime, timezone
-from typing import List
+from typing import List, Optional
 
 from bson import Binary, ObjectId
 from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile
@@ -46,6 +46,12 @@ class Component(BaseModel):
 
 class ArchitecturePayload(BaseModel):
     components: List[Component] = Field(default_factory=list)
+    # Optimistic-concurrency token: the `rev` the client read with GET. The writer
+    # compare-and-swaps on it (see save_architecture). When omitted (None) the write
+    # is unconditional — convenient for first-time callers, but it skips the
+    # lost-update guard, so a concurrent edit can be silently overwritten. Clients
+    # that read an existing architecture SHOULD echo its rev back.
+    base_rev: Optional[int] = None
 
 
 async def _load_analysis(db, analysis_id: str) -> dict:
@@ -65,7 +71,8 @@ async def get_architecture(analysis_id: str, user: dict = Depends(verify_supabas
     await _load_analysis(db, analysis_id)
     doc = await db.fta_architecture.find_one({"analysis_id": analysis_id})
     components = doc.get("components", []) if doc else []
-    return {"components": components, "graph": graph_summary(components)}
+    rev = (doc or {}).get("rev", 0)
+    return {"components": components, "graph": graph_summary(components), "rev": rev}
 
 
 @router.put("/analyses/{analysis_id}/architecture")
@@ -74,26 +81,47 @@ async def save_architecture(
     payload: ArchitecturePayload,
     user: dict = Depends(verify_supabase_token),
 ):
-    """Replace the whole component list for an analysis."""
+    """Replace the whole component list for an analysis.
+
+    Optimistic concurrency: when the request carries `base_rev`, the write is a
+    compare-and-swap on that rev — if another writer has bumped it since the client
+    read, the write is rejected with 409 ("stale - reload"). When `base_rev` is
+    omitted the write is unconditional (lost-update risk — see ArchitecturePayload).
+    """
     db = await get_database()
     analysis = await _load_analysis(db, analysis_id)
     components = [c.model_dump() for c in payload.components]
     now = datetime.now(timezone.utc)
+    set_fields = {
+        "analysis_id": analysis_id,
+        "project_id": analysis["project_id"],
+        "components": components,
+        "updated_by": user["email"],
+        "updated_at": now,
+    }
 
-    await db.fta_architecture.update_one(
-        {"analysis_id": analysis_id},
-        {
-            "$set": {
-                "analysis_id": analysis_id,
-                "project_id": analysis["project_id"],
-                "components": components,
-                "updated_by": user["email"],
-                "updated_at": now,
+    if payload.base_rev is None:
+        # unconditional path (lost-update risk accepted): upsert + ensure a rev exists.
+        await db.fta_architecture.update_one(
+            {"analysis_id": analysis_id},
+            {
+                "$set": set_fields,
+                "$inc": {"rev": 1},
+                "$setOnInsert": {"created_at": now},
             },
-            "$setOnInsert": {"created_at": now},
-        },
-        upsert=True,
-    )
+            upsert=True,
+        )
+        doc = await db.fta_architecture.find_one({"analysis_id": analysis_id})
+        new_rev = (doc or {}).get("rev", 1)
+    else:
+        # compare-and-swap on the rev the client read.
+        result = await db.fta_architecture.update_one(
+            {"analysis_id": analysis_id, "rev": payload.base_rev},
+            {"$set": set_fields, "$inc": {"rev": 1}},
+        )
+        if result.matched_count == 0:
+            raise HTTPException(status_code=409, detail="stale - reload")
+        new_rev = payload.base_rev + 1
 
     await trigger_fta_update_webhook(
         project_id=analysis["project_id"],
@@ -101,7 +129,7 @@ async def save_architecture(
         update_type="architecture",
         analysis_id=analysis_id,
     )
-    return {"components": components, "graph": graph_summary(components)}
+    return {"components": components, "graph": graph_summary(components), "rev": new_rev}
 
 
 @router.get("/analyses/{analysis_id}/architecture/graph")

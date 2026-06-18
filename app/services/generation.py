@@ -21,7 +21,9 @@ import anthropic
 import networkx as nx
 
 from app.config import settings
+from app.services.arch_diff import arch_revision
 from app.services.graph import build_graph
+from app.services.regen import stamp_arch_revision
 
 # The pure substrate (id helpers, deterministic assembler, merge/diff/integrity,
 # the AI-output pydantic models, the signal-fault catalog, _gate, _feeder_of) lives
@@ -182,8 +184,11 @@ async def generate_for_top_event(db, analysis: dict, components: List[dict], top
     if docs:
         await db.fta_box_analyses.insert_many(docs)
 
-    # assemble + persist the tree (pure transform)
+    # assemble + persist the tree (pure transform). Stamp the tree's provenance
+    # arch revision at generation time so drift can be detected against later
+    # architecture edits (regen.py owns the stamp convention).
     tree = build_fault_tree(top_event, graph, components_by_id, fm_by_comp, analyses)
+    stamp_arch_revision(tree, components)
     now = datetime.now(timezone.utc)
     await db.fta_trees.update_one(
         {"analysis_id": analysis_id, "top_event_id": top_id},
@@ -192,7 +197,16 @@ async def generate_for_top_event(db, analysis: dict, components: List[dict], top
                 "analysis_id": analysis_id, "top_event_id": top_id, "project_id": analysis["project_id"],
                 "tree": tree, "model": settings.FTA_MODEL, "node_count": len(tree["nodes"]),
                 "boxes_analysed": len(analyses), "generated_at": now, "edited": False,
+                # stamp the doc-level provenance revision too (mirrors the tree stamp),
+                # so a stale-accept's rev guard and drift checks have a doc-level anchor.
+                "built_against_arch_revision": arch_revision(components),
+                # a (re)generation REPLACES the live tree, so any pending proposed
+                # draft is stale — clear it.
+                "draft": None,
             },
+            # the live tree just changed, so the rev MUST advance: a reviewer holding a
+            # draft against the old rev (or its old draft_id) will now fail the accept CAS.
+            "$inc": {"rev": 1},
             "$setOnInsert": {"created_at": now},
         },
         upsert=True,

@@ -1,14 +1,20 @@
 # app/api/v1/trees.py
 
 """
-Step 5 (data side) — read / edit the generated FaultTree + export.
+Step 5 (data side) — read / edit / REGENERATE the generated FaultTree + export.
 
-Edits are ABSOLUTE: PUT overwrites the tree and marks it edited; there is no
-regenerate after editing (the edited tree is the final, human-owned artifact).
+Edits are ABSOLUTE: PUT overwrites the live tree and marks it edited. Regeneration
+(Phase 1) is the controlled exception: it NEVER mutates the live tree — it proposes
+a `draft` sub-doc, and a separate accept step promotes that draft under an
+optimistic-concurrency (rev) guard.
+
+OPTIMISTIC CONCURRENCY: every fta_trees doc carries an integer `rev` (default 0).
+The mutating endpoints (PUT save, accept) compare-and-swap on the `base_rev` the
+client read; a mismatch means another writer won the race → 409 "stale - reload".
 """
 
 from datetime import datetime, timezone
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from bson import ObjectId
 from fastapi import APIRouter, Depends, HTTPException, Response
@@ -16,9 +22,14 @@ from pydantic import BaseModel
 
 from app.auth import verify_supabase_token
 from app.db import get_database
+from app.services.arch_diff import arch_revision
+from app.services.assemble import failure_modes_for
 from app.services.cutsets import enumerate_cut_sets
+from app.services.generation import _load_fm_catalog
 from app.services.graphviz_export import to_dot, to_svg
 from app.services.quantify import calculate_tree
+from app.services.regen import is_drifted
+from app.services.regen_service import regenerate_top_event
 from app.utils.webhook_helper import trigger_fta_update_webhook
 
 router = APIRouter()
@@ -26,6 +37,9 @@ router = APIRouter()
 
 class SaveTreeRequest(BaseModel):
     tree: Dict[str, Any]
+    # optimistic-concurrency token (the rev the client read). None == unconditional
+    # write (lost-update risk accepted — see save_tree).
+    base_rev: Optional[int] = None
 
 
 class CalcRequest(BaseModel):
@@ -39,6 +53,15 @@ class CutSetRequest(BaseModel):
     max_order: int = 4
 
 
+class AcceptRequest(BaseModel):
+    # the draft_id the reviewer saw (returned by /regenerate). The accept CAS matches
+    # on it so a draft REPLACED by a concurrent regenerate is never promoted.
+    draft_id: str
+    base_rev: Optional[int] = None
+    # promote a partial regeneration anyway (default: refuse with 409).
+    force: bool = False
+
+
 async def _get_tree_doc(db, analysis_id: str, top_event_id: str) -> dict:
     doc = await db.fta_trees.find_one({"analysis_id": analysis_id, "top_event_id": top_event_id})
     if not doc:
@@ -46,10 +69,36 @@ async def _get_tree_doc(db, analysis_id: str, top_event_id: str) -> dict:
     return doc
 
 
+async def _current_components(db, analysis_id: str) -> list:
+    arch = await db.fta_architecture.find_one({"analysis_id": analysis_id})
+    return (arch or {}).get("components", []) or []
+
+
+def _draft_summary(draft_doc: Optional[dict]) -> Optional[dict]:
+    """A compact, tree-free summary of a stored draft sub-doc (the live tree and the
+    full draft tree are big; the regenerate endpoints return only this + the diff)."""
+    if not draft_doc:
+        return None
+    tree = draft_doc.get("tree") or {}
+    return {
+        "draft_id": draft_doc.get("draft_id"),
+        "node_count": len(tree.get("nodes") or {}),
+        "arch_revision": draft_doc.get("arch_revision"),
+        "partial": draft_doc.get("partial", False),
+        "failed_components": draft_doc.get("failed_components", []),
+        "created_at": draft_doc["created_at"].isoformat()
+        if draft_doc.get("created_at") else None,
+        "created_by": draft_doc.get("created_by"),
+    }
+
+
 @router.get("/analyses/{analysis_id}/trees/{top_event_id}")
 async def get_tree(analysis_id: str, top_event_id: str, user: dict = Depends(verify_supabase_token)):
     db = await get_database()
     doc = await _get_tree_doc(db, analysis_id, top_event_id)
+    # drift: is the live tree's stamped arch revision stale vs the CURRENT architecture?
+    components = await _current_components(db, analysis_id)
+    drift = is_drifted(doc.get("tree"), components)
     return {
         "tree": doc.get("tree"),
         "model": doc.get("model"),
@@ -57,6 +106,10 @@ async def get_tree(analysis_id: str, top_event_id: str, user: dict = Depends(ver
         "boxes_analysed": doc.get("boxes_analysed"),
         "edited": doc.get("edited", False),
         "generated_at": doc["generated_at"].isoformat() if doc.get("generated_at") else None,
+        "rev": doc.get("rev", 0),
+        "drift": drift,
+        "arch_revision": arch_revision(components),
+        "has_draft": bool(doc.get("draft")),
     }
 
 
@@ -65,17 +118,33 @@ async def save_tree(
     analysis_id: str, top_event_id: str, data: SaveTreeRequest,
     user: dict = Depends(verify_supabase_token),
 ):
-    """Persist human edits. Edits are absolute — no regenerate after this."""
+    """Persist human edits. Edits are absolute.
+
+    Optimistic concurrency: when `base_rev` is supplied, the write is a
+    compare-and-swap on that rev (409 "stale - reload" on mismatch). When omitted
+    the write is unconditional (lost-update risk accepted).
+    """
     db = await get_database()
     await _get_tree_doc(db, analysis_id, top_event_id)
     tree = data.tree
-    await db.fta_trees.update_one(
-        {"analysis_id": analysis_id, "top_event_id": top_event_id},
-        {"$set": {
-            "tree": tree, "node_count": len(tree.get("nodes", {})), "edited": True,
-            "edited_by": user["email"], "updated_at": datetime.now(timezone.utc),
-        }},
-    )
+    now = datetime.now(timezone.utc)
+    set_fields = {
+        "tree": tree, "node_count": len(tree.get("nodes", {})), "edited": True,
+        "edited_by": user["email"], "updated_at": now,
+    }
+    key = {"analysis_id": analysis_id, "top_event_id": top_event_id}
+    if data.base_rev is None:
+        await db.fta_trees.update_one(key, {"$set": set_fields, "$inc": {"rev": 1}})
+        doc = await db.fta_trees.find_one(key)
+        new_rev = (doc or {}).get("rev", 1)
+    else:
+        result = await db.fta_trees.update_one(
+            {**key, "rev": data.base_rev}, {"$set": set_fields, "$inc": {"rev": 1}}
+        )
+        if result.matched_count == 0:
+            raise HTTPException(status_code=409, detail="stale - reload")
+        new_rev = data.base_rev + 1
+
     if ObjectId.is_valid(top_event_id):
         te = await db.fta_top_events.find_one({"_id": ObjectId(top_event_id)})
         if te:
@@ -83,7 +152,149 @@ async def save_tree(
                 project_id=te["project_id"], user_email=user["email"],
                 update_type="tree", analysis_id=analysis_id,
             )
-    return {"tree": tree, "edited": True}
+    return {"tree": tree, "edited": True, "rev": new_rev}
+
+
+# ── REGENERATION (draft-vs-live) ──────────────────────────────────────────────--
+async def _load_regen_inputs(db, analysis_id: str, top_event_id: str):
+    """Resolve (analysis, components, top_event, fm_by_comp) for a regen run. Raises
+    the appropriate HTTPException on any missing/invalid piece."""
+    try:
+        analysis = await db.fta_analyses.find_one({"_id": ObjectId(analysis_id)})
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid analysis ID")
+    if not analysis:
+        raise HTTPException(status_code=404, detail="FTA analysis not found")
+
+    components = await _current_components(db, analysis_id)
+    if not components:
+        raise HTTPException(status_code=400, detail="architecture has no components — build it first")
+
+    if not ObjectId.is_valid(top_event_id):
+        raise HTTPException(status_code=400, detail="Invalid top event ID")
+    top_event = await db.fta_top_events.find_one({"_id": ObjectId(top_event_id)})
+    if not top_event:
+        raise HTTPException(status_code=404, detail="Top event not found")
+
+    catalog_map = await _load_fm_catalog(db)
+    components_by_id = {c["id"]: c for c in components}
+    fm_by_comp = {cid: failure_modes_for(components_by_id[cid], catalog_map) for cid in components_by_id}
+    return analysis, components, top_event, fm_by_comp
+
+
+@router.post("/analyses/{analysis_id}/trees/{top_event_id}/regenerate")
+async def regenerate(
+    analysis_id: str, top_event_id: str, user: dict = Depends(verify_supabase_token)
+):
+    """Propose a regenerated tree as a DRAFT — does NOT touch the live tree.
+
+    Runs the smart full-regen (AI over the whole upstream cone), stores the result
+    on the fta_trees doc as `draft`, and returns the change summary. A per-box AI
+    failure does not abort the run — it flags the draft `partial` (and accept will
+    refuse a partial draft unless forced).
+    """
+    db = await get_database()
+    analysis, components, top_event, fm_by_comp = await _load_regen_inputs(
+        db, analysis_id, top_event_id
+    )
+    # carry the acting user into the draft sub-doc's created_by (regen_service reads
+    # analysis["_regen_actor"]).
+    analysis = {**analysis, "_regen_actor": user["email"]}
+    result = await regenerate_top_event(db, analysis, components, top_event, fm_by_comp)
+    return {
+        "draft_id": result["draft_id"],
+        "rev": result["rev"],
+        "diff": result["diff"],
+        "merge_report": result["merge_report"],
+        "drift": result["drift"],
+        "partial": result["partial"],
+        "failed_components": result["failed_components"],
+        "draft": _draft_summary(
+            (await _get_tree_doc(db, analysis_id, top_event_id)).get("draft")
+        ),
+    }
+
+
+@router.post("/analyses/{analysis_id}/trees/{top_event_id}/regenerate/accept")
+async def regenerate_accept(
+    analysis_id: str, top_event_id: str, data: AcceptRequest,
+    user: dict = Depends(verify_supabase_token),
+):
+    """Promote the proposed draft to the live tree under a draft-id compare-and-swap.
+
+    Refuses a `partial` draft with 409 unless `force=true`. The promotion is ONE
+    atomic update_one whose filter pins BOTH the live-tree `rev` (when base_rev is
+    supplied) AND the `draft.draft_id`. A single matched_count==0 therefore catches
+    BOTH races at once:
+      * a concurrent live-tree edit (rev moved), and
+      * a concurrent regenerate that REPLACED the draft (draft_id moved).
+    On success: live tree = draft.tree, built_against_arch_revision set, draft
+    cleared, rev incremented, edited marked, fta-updated webhook fired.
+    """
+    db = await get_database()
+    doc = await _get_tree_doc(db, analysis_id, top_event_id)
+    draft_doc = doc.get("draft")
+    if not draft_doc or not draft_doc.get("tree"):
+        raise HTTPException(status_code=404, detail="No pending draft to accept — regenerate first")
+    # enforce the partial-refusal BEFORE the CAS (read the draft we're being asked to
+    # accept; the CAS below re-pins draft_id so a swap between here and the write fails).
+    if draft_doc.get("partial") and not data.force:
+        raise HTTPException(status_code=409, detail="cannot accept a partial regeneration")
+
+    draft_tree = draft_doc["tree"]
+    now = datetime.now(timezone.utc)
+    set_fields = {
+        "tree": draft_tree,
+        "node_count": len(draft_tree.get("nodes", {})),
+        # the draft was already stamped against the architecture it was built on.
+        "built_against_arch_revision": draft_tree.get("built_against_arch_revision"),
+        "edited": True,
+        "edited_by": user["email"],
+        "updated_at": now,
+        "draft": None,
+    }
+    # ONE atomic compare-and-swap. The filter ALWAYS pins the draft_id the reviewer
+    # accepted; when base_rev is supplied it ALSO pins the live rev. base_rev=None is
+    # the unconditional-rev case ONLY — the draft_id match is never optional.
+    cas_filter = {
+        "analysis_id": analysis_id,
+        "top_event_id": top_event_id,
+        "draft.draft_id": data.draft_id,
+    }
+    if data.base_rev is not None:
+        cas_filter["rev"] = data.base_rev
+    result = await db.fta_trees.update_one(
+        cas_filter, {"$set": set_fields, "$inc": {"rev": 1}}
+    )
+    if result.matched_count == 0:
+        raise HTTPException(status_code=409, detail="stale or draft changed - re-review")
+    fresh = await db.fta_trees.find_one(
+        {"analysis_id": analysis_id, "top_event_id": top_event_id}
+    )
+    new_rev = (fresh or {}).get("rev", 1)
+
+    if ObjectId.is_valid(top_event_id):
+        te = await db.fta_top_events.find_one({"_id": ObjectId(top_event_id)})
+        if te:
+            await trigger_fta_update_webhook(
+                project_id=te["project_id"], user_email=user["email"],
+                update_type="tree", analysis_id=analysis_id,
+            )
+    return {"tree": draft_tree, "edited": True, "rev": new_rev}
+
+
+@router.post("/analyses/{analysis_id}/trees/{top_event_id}/regenerate/reject")
+async def regenerate_reject(
+    analysis_id: str, top_event_id: str, user: dict = Depends(verify_supabase_token)
+):
+    """Discard the proposed draft. The live tree is untouched. Idempotent."""
+    db = await get_database()
+    await _get_tree_doc(db, analysis_id, top_event_id)
+    await db.fta_trees.update_one(
+        {"analysis_id": analysis_id, "top_event_id": top_event_id},
+        {"$set": {"draft": None}},
+    )
+    return {"ok": True}
 
 
 @router.post("/analyses/{analysis_id}/trees/{top_event_id}/calculate")
