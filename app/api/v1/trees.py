@@ -29,7 +29,7 @@ from app.services.cutsets import enumerate_cut_sets
 from app.services.generation import _load_fm_catalog
 from app.services.graphviz_export import to_dot, to_svg
 from app.services.quantify import calculate_tree
-from app.services.regen import is_drifted
+from app.services.regen import is_drifted, stamp_arch_revision
 from app.services.regen_service import regenerate_top_event
 from app.utils.webhook_helper import trigger_fta_update_webhook
 
@@ -111,7 +111,10 @@ async def get_tree(analysis_id: str, top_event_id: str, user: dict = Depends(ver
     doc = await _get_tree_doc(db, analysis_id, top_event_id)
     # drift: is the live tree's stamped arch revision stale vs the CURRENT architecture?
     components = await _current_components(db, analysis_id)
-    drift = is_drifted(doc.get("tree"), components)
+    provenance = doc.get("provenance")
+    # A hand-built (manual) tree is never regenerated, so it never "drifts" — suppress the
+    # drift banner / regen affordance for it (regenerate also refuses manual trees).
+    drift = False if provenance == "manual" else is_drifted(doc.get("tree"), components)
     return {
         "tree": doc.get("tree"),
         "model": doc.get("model"),
@@ -121,6 +124,7 @@ async def get_tree(analysis_id: str, top_event_id: str, user: dict = Depends(ver
         "generated_at": doc["generated_at"].isoformat() if doc.get("generated_at") else None,
         "rev": doc.get("rev", 0),
         "drift": drift,
+        "provenance": provenance,
         "arch_revision": arch_revision(components),
         "has_draft": bool(doc.get("draft")),
     }
@@ -179,6 +183,95 @@ async def save_tree(
     return {"tree": tree, "edited": True, "rev": new_rev}
 
 
+@router.post("/analyses/{analysis_id}/trees/{top_event_id}/seed", status_code=201)
+async def seed_manual_tree(
+    analysis_id: str, top_event_id: str, user: dict = Depends(verify_supabase_token)
+):
+    """Create an empty (TOP-only) fault tree so a top event can be built BY HAND.
+
+    "Generate without AI": inserts a single TOP node (labelled with the hazard name),
+    stamps the CURRENT arch revision so the tree is NOT immediately drift-flagged, and
+    flips `has_tree`. After this, the normal get/PUT-autosave path works because the
+    `fta_trees` doc now exists. 409 if a tree already exists — never clobber a built one.
+    """
+    db = await get_database()
+    try:
+        analysis = await db.fta_analyses.find_one({"_id": ObjectId(analysis_id)})
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid analysis ID")
+    if not analysis:
+        raise HTTPException(status_code=404, detail="FTA analysis not found")
+    if not ObjectId.is_valid(top_event_id):
+        raise HTTPException(status_code=400, detail="Invalid top event ID")
+    top_event = await db.fta_top_events.find_one({"_id": ObjectId(top_event_id)})
+    if not top_event:
+        raise HTTPException(status_code=404, detail="Top event not found")
+
+    existing = await db.fta_trees.find_one(
+        {"analysis_id": analysis_id, "top_event_id": top_event_id}
+    )
+    if existing and existing.get("tree"):
+        raise HTTPException(status_code=409, detail="A fault tree already exists for this top event")
+
+    components = await _current_components(db, analysis_id)
+    # canonical TOP id (matches the assembler's top_id(str(_id)) so a seeded tree's TOP
+    # node merges BY ID if it is ever regenerated — see assemble.build_fault_tree).
+    troot = f"TOP:{str(top_event['_id'])}"
+    tree: Dict[str, Any] = {
+        "top_event_id": troot,
+        "nodes": {
+            troot: {
+                "id": troot,
+                "label": top_event.get("hazardous_event") or "Hazard",
+                "kind": "top",
+                "gate": {"type": "OR"},
+                "children": [],
+                "asil": top_event.get("asil"),
+                "provenance": "manual",
+            }
+        },
+    }
+    stamp_arch_revision(tree, components)  # so is_drifted() is False against current arch
+    now = datetime.now(timezone.utc)
+    # ATOMIC create: put the whole body under $setOnInsert and let the upsert itself be the
+    # guard — if a doc already exists (a concurrent generate/seed won the race) nothing is
+    # inserted (upserted_id is None) and we 409 instead of clobbering it / resetting rev.
+    result = await db.fta_trees.update_one(
+        {"analysis_id": analysis_id, "top_event_id": top_event_id},
+        {
+            "$setOnInsert": {
+                "analysis_id": analysis_id, "top_event_id": top_event_id,
+                "project_id": analysis["project_id"], "tree": tree, "model": None,
+                "node_count": 1, "boxes_analysed": 0, "generated_at": now, "created_at": now,
+                "edited": False, "built_against_arch_revision": arch_revision(components),
+                "draft": None, "rev": 0, "provenance": "manual",
+            },
+        },
+        upsert=True,
+    )
+    if result.upserted_id is None:
+        raise HTTPException(status_code=409, detail="A fault tree already exists for this top event")
+    await db.fta_top_events.update_one(
+        {"_id": ObjectId(top_event_id)}, {"$set": {"has_tree": True}}
+    )
+
+    await record_change(
+        db, action="seed_manual_tree", analysis_id=analysis_id, top_event_id=top_event_id,
+        project_id=analysis["project_id"], actor=user["email"], rev_before=None, rev_after=0,
+    )
+    await trigger_fta_update_webhook(
+        project_id=analysis["project_id"], user_email=user["email"],
+        update_type="tree", analysis_id=analysis_id,
+    )
+
+    return {
+        "tree": tree, "model": None, "node_count": 1, "boxes_analysed": 0,
+        "edited": False, "generated_at": now.isoformat(), "rev": 0,
+        "drift": False, "provenance": "manual",
+        "arch_revision": arch_revision(components), "has_draft": False,
+    }
+
+
 # ── REGENERATION (draft-vs-live) ──────────────────────────────────────────────--
 async def _load_regen_inputs(db, analysis_id: str, top_event_id: str):
     """Resolve (analysis, components, top_event, fm_by_comp) for a regen run. Raises
@@ -221,6 +314,16 @@ async def regenerate(
     analysis, components, top_event, fm_by_comp = await _load_regen_inputs(
         db, analysis_id, top_event_id
     )
+    # A hand-built (manual) tree has no AI box-analyses behind it — regenerating would
+    # REPLACE the user's hand-built structure with an AI tree. Refuse rather than destroy it.
+    live = await db.fta_trees.find_one(
+        {"analysis_id": analysis_id, "top_event_id": top_event_id}, {"provenance": 1}
+    )
+    if live and live.get("provenance") == "manual":
+        raise HTTPException(
+            status_code=409,
+            detail="A hand-built (manual) fault tree is not regenerated — edit it directly.",
+        )
     # carry the acting user into the draft sub-doc's created_by (regen_service reads
     # analysis["_regen_actor"]).
     analysis = {**analysis, "_regen_actor": user["email"]}
