@@ -316,7 +316,7 @@ def build_fault_tree(top_event: dict, graph: "nx.DiGraph",
             ce = ce_id(cid)
             nodes[ce] = {
                 "id": ce,
-                "label": f"Error in {name(cid)}",
+                "label": f'Component error: "{name(cid)}"',
                 "kind": "component_error",
                 "component_id": cid,
                 "gate": _gate(ba.component_error.gate),
@@ -347,7 +347,7 @@ def build_fault_tree(top_event: dict, graph: "nx.DiGraph",
             se = sig_id(cid, sigId)
             nodes[se] = {
                 "id": se,
-                "label": f"Error in '{sname}'",
+                "label": f'Comm error: "{sname}"',
                 "kind": "signal_error",
                 "component_id": cid,
                 "signal_id": sigId,
@@ -360,14 +360,10 @@ def build_fault_tree(top_event: dict, graph: "nx.DiGraph",
             faults = ia.self_corruption.applicable_signal_faults
             # (a) internal signal faults grouped under SINT — BEs sorted by sfId
             if faults:
-                is_comm = (
-                    components_by_id.get(cid, {}).get("type") == "Data transmission"
-                    or (feeder and components_by_id.get(feeder, {}).get("type") == "Data transmission")
-                )
                 internal = sint_id(cid, sigId)
                 nodes[internal] = {
                     "id": internal,
-                    "label": "Communication internal error" if is_comm else "Internal signal fault",
+                    "label": f'Comm internal error: "{sname}"',
                     "kind": "signal_internal",
                     "component_id": cid,
                     "signal_id": sigId,
