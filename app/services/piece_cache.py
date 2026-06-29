@@ -23,9 +23,12 @@ Three concepts, kept strictly apart:
         An input/feeder/signal-catalog change does NOT appear here, so a yellow is a
         guaranteed hit on an input-only architecture change.
       - green (input_analysis): the CONSUMER component {name,type} + signal NAME + the
-        RESOLVED feeder {id,name} + the SIGNAL_FAULT_CATALOG + hazard_ctx + the IA
-        prompt-version tag + FTA_MODEL. signal_name IS HASHED (R2): an input rename busts
-        THIS green. The consumer component {name,type} is hashed too because
+        RESOLVED feeder {id,name} + the EFFECTIVE per-call signal-fault catalog (the menu
+        actually sent to the AI for THIS piece, D3.1 — NOT a module-import constant) +
+        hazard_ctx + the IA prompt-version tag + FTA_MODEL. signal_name IS HASHED (R2): an
+        input rename busts THIS green. The catalog is hashed as a sorted [{id,name}] (like
+        the failure-mode list), so editing the DB signal-fault catalog (fta_signal_fault_
+        catalog) busts every green computed against the old menu. The consumer component {name,type} is hashed too because
         emit_input_analysis SENDS the consumer component to the AI — so a consumer
         rename/retype also busts the green (review-found under-inclusion fix; the
         fingerprint hashes exactly the bytes the AI receives). A SIBLING signal on the
@@ -108,7 +111,11 @@ def _sha(obj) -> str:
 SYSTEM_PROMPT_CE_TAG = _sha(SYSTEM_PROMPT_CE)
 SYSTEM_PROMPT_IA_TAG = _sha(SYSTEM_PROMPT_IA)
 SYSTEM_PROMPT_NG_TAG = _sha(SYSTEM_PROMPT_NG)
-SIGNAL_FAULT_CATALOG_HASH = _sha(SIGNAL_FAULT_CATALOG)
+# NOTE: there is intentionally NO module-level signal-fault-catalog hash. The green
+# fingerprint hashes the EFFECTIVE per-call catalog (the menu actually sent to the AI for
+# that piece, D3.1), threaded in by the caller — see input_analysis_fingerprint. Hashing a
+# constant here would NOT bust a green when the DB catalog (fta_signal_fault_catalog) is
+# edited, serving a stale green.
 
 
 def _hazard_ctx_hash(hazard_ctx: Optional[dict]) -> str:
@@ -174,19 +181,28 @@ def component_error_fingerprint(component: dict, component_failure_modes: list,
 
 
 def input_analysis_fingerprint(signal: dict, feeder: Optional[dict],
-                               hazard_ctx: dict, component: dict) -> str:
+                               hazard_ctx: dict, component: dict,
+                               signal_fault_modes: Optional[list] = None) -> str:
     """GREEN fingerprint (input_analysis). Hashes the EXACT inputs emit_input_analysis
     sees for ONE signal: signal NAME (R2 — a rename busts THIS green) + the RESOLVED
-    feeder {id,name} + the SIGNAL_FAULT_CATALOG + the hazard context + the IA
+    feeder {id,name} + the EFFECTIVE signal-fault catalog + the hazard context + the IA
     prompt-version tag + FTA_MODEL — PLUS the CONSUMER component {name,type}.
+
+    SIGNAL-FAULT CATALOG (D3.1): the catalog hashed is the EFFECTIVE per-call menu — the
+    list emit_input_analysis actually sends to the AI for this piece, NOT a module-import
+    constant. It is resolved as `signal_fault_modes` (the explicit arg) → the signal dict's
+    `signal_fault_modes` → the hardcoded SIGNAL_FAULT_CATALOG, and hashed as a sorted
+    [{id,name}] (mirroring _sorted_modes for failure modes). So once the DB catalog
+    (fta_signal_fault_catalog) is edited to differ from the constant, this green busts and
+    re-runs against the new menu — without this, a stale green computed against the OLD menu
+    would be served (the dangerous under-inclusion direction) and the §5.4 oracle breaks.
 
     The consumer component is REQUIRED and hashed because emit_input_analysis sends the
     consumer `component:{id,name,type}` block to the AI (generation.py) and the IA prompt
     reasons about "ONE component and ONE of its input signals". So a consumer rename or
     type-change DOES change this green's AI input and MUST bust it — otherwise a stale
-    green is served (the dangerous under-inclusion direction) and the §5.4 oracle breaks,
-    since full-regen re-feeds the new name/type. (`component` has no default so a caller
-    can never silently drop it.)
+    green is served and the §5.4 oracle breaks, since full-regen re-feeds the new name/type.
+    (`component` has no default so a caller can never silently drop it.)
 
     Per-signal isolation still holds: a SIBLING signal on the same component never appears
     here, so adding/removing/renaming a sibling does NOT move this green's hash. A feeder
@@ -194,6 +210,15 @@ def input_analysis_fingerprint(signal: dict, feeder: Optional[dict],
     part of the cache KEY (not the fingerprint)."""
     feeder = feeder or {}
     comp = component or {}
+    # The EFFECTIVE signal-fault menu for THIS piece, in the same precedence emit_input_analysis
+    # uses: the explicit per-call catalog, else the one carried on the signal dict, else the
+    # hardcoded default. Reduced to a sorted [{id,name}] so order/extra-field changes don't move
+    # the hash but a real id/name edit (DB catalog divergence) does.
+    catalog = signal_fault_modes
+    if catalog is None:
+        catalog = signal.get("signal_fault_modes")
+    if catalog is None:
+        catalog = SIGNAL_FAULT_CATALOG
     fingerprint = {
         "piece": KIND_INPUT_ANALYSIS,
         "component_id": str(comp.get("id", "")),
@@ -203,7 +228,7 @@ def input_analysis_fingerprint(signal: dict, feeder: Optional[dict],
         "signal_name": str(signal.get("signal_name", "")),   # LOCKED R2: rename busts this green
         "resolved_feeder_id": (str(feeder.get("id")) if feeder.get("id") is not None else None),
         "resolved_feeder_name": (str(feeder.get("name")) if feeder.get("name") is not None else None),
-        "signal_fault_catalog_hash": SIGNAL_FAULT_CATALOG_HASH,
+        "signal_fault_catalog": _sorted_modes(catalog),   # EFFECTIVE per-call menu (D3.1), not a constant
         "hazard_ctx_hash": _hazard_ctx_hash(hazard_ctx),
         "system_prompt_hash": SYSTEM_PROMPT_IA_TAG,
         "fta_model": settings.FTA_MODEL,
@@ -242,7 +267,9 @@ def fingerprint_for(piece_kind: str, **inputs) -> str:
     """Dispatch helper → the right fingerprint function for `piece_kind`.
 
     component_error: component=, component_failure_modes=, hazard_ctx=, [catalog_hash=]
-    input_analysis : signal=, feeder=, hazard_ctx=, component=  (the CONSUMER component)
+    input_analysis : signal=, feeder=, hazard_ctx=, component=, [signal_fault_modes=]
+                     (component is the CONSUMER; signal_fault_modes is the EFFECTIVE per-call
+                      catalog — it falls back to the signal dict / the constant if omitted)
     node_gate      : child_summary=, hazard_ctx=, component=
 
     `component` is REQUIRED for input_analysis + node_gate (KeyError if omitted) — it is
@@ -256,7 +283,7 @@ def fingerprint_for(piece_kind: str, **inputs) -> str:
     if piece_kind == KIND_INPUT_ANALYSIS:
         return input_analysis_fingerprint(
             inputs["signal"], inputs.get("feeder"), inputs.get("hazard_ctx"),
-            inputs["component"],
+            inputs["component"], inputs.get("signal_fault_modes"),
         )
     if piece_kind == KIND_NODE_GATE:
         return node_gate_fingerprint(

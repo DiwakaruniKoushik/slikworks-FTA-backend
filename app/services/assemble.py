@@ -31,6 +31,15 @@ import networkx as nx
 from pydantic import BaseModel, Field
 
 
+# ── precision cutoff (D1.3) ───────────────────────────────────────────────────
+# Default confidence cutoff for the live/candidate split. A cause with
+# confidence >= CONFIDENCE_CUTOFF renders as a LIVE basic event; below it the cause
+# is still PERSISTED (demote-not-delete) but tagged is_candidate so the UI drawers
+# it. Because nothing is discarded, the cutoff is a view-time knob (passed into
+# build_fault_tree), not a hard constant — this is only the default.
+CONFIDENCE_CUTOFF = 0.85
+
+
 # ── catalogs ──────────────────────────────────────────────────────────────────
 SIGNAL_FAULT_CATALOG = [
     {"id": "sf_loss", "name": "loss of signal"},
@@ -56,10 +65,10 @@ def _slug(s: str) -> str:
     return "fm_" + re.sub(r"[^a-z0-9]+", "_", (s or "").lower()).strip("_")[:40]
 
 
-def failure_modes_for(component: dict, catalog_map: Dict[str, list]) -> List[dict]:
-    """A component's candidate failure modes — from the shared catalog if its type
-    matches, else a generic default set. Always returns a non-empty list."""
-    fms = catalog_map.get((component.get("type") or "").strip())
+def _normalize_failure_modes(fms) -> List[dict]:
+    """Coerce a raw failure-mode list (strings or dicts in any of the legacy shapes)
+    into a clean [{id,name}] list. Returns [] (not the default set) when nothing
+    usable is present, so callers can decide whether to fall back."""
     out: List[dict] = []
     for fm in fms or []:
         if isinstance(fm, str):
@@ -68,6 +77,26 @@ def failure_modes_for(component: dict, catalog_map: Dict[str, list]) -> List[dic
             name = fm.get("name") or fm.get("failureMode") or fm.get("mode") or fm.get("description")
             if name:
                 out.append({"id": str(fm.get("id") or fm.get("_id") or _slug(name)), "name": str(name)})
+    return out
+
+
+def failure_modes_for(component: dict, catalog_map: Dict[str, list]) -> List[dict]:
+    """A component's candidate failure modes — PREFER the component's project-local
+    copy (`component['failureModes']`, the per-project editable list added by the
+    architecture track, D4.3) when present, else the shared component-type catalog
+    keyed on `component.type`, else a generic default set. Always returns a
+    non-empty list.
+
+    The local `failureModes` field is read DEFENSIVELY (it may be absent on legacy
+    architectures, or present-but-empty) so old data keeps working unchanged: an
+    absent/empty local list falls through to the catalog exactly as before."""
+    # (D4.3) the per-project local copy wins when it has usable entries.
+    local = _normalize_failure_modes(component.get("failureModes"))
+    if local:
+        return local
+
+    fms = catalog_map.get((component.get("type") or "").strip())
+    out = _normalize_failure_modes(fms)
     return out or [dict(m) for m in DEFAULT_FAILURE_MODES]
 
 
@@ -89,19 +118,37 @@ class Gate(BaseModel):
 
 
 class Selected(BaseModel):
+    """One scored candidate cause. `provenance` distinguishes a CATALOG cause (a
+    component-type failure mode or a signal-fault catalog entry, whose label resolves
+    from the catalog by id) from an AI-NOVEL cause the model proposed beyond the
+    catalog (D1.2) — which carries its OWN `label` (catalog causes leave it ""). The
+    `confidence` is now USED downstream (D1.3: >= cutoff -> live basic event, < cutoff
+    -> candidate drawer), not merely recorded."""
     id: str
     confidence: float = 0.7
     rationale: str = ""
     uncertain: bool = False
+    # D1.2 — "catalog" (id resolves to a catalog label) | "ai_novel" (free-form cause
+    # the model proposed, not in the catalog; carries its own label).
+    provenance: str = "catalog"
+    # D1.2 — label for an ai_novel cause (catalog causes resolve their label from the
+    # catalog, so they leave this empty).
+    label: str = ""
 
 
 class ComponentError(BaseModel):
     applicable_failure_modes: List[Selected] = Field(default_factory=list)
+    # D1.2 — NOVEL component-failure causes the AI proposes that are NOT in
+    # `component_failure_modes` (each provenance="ai_novel", carrying its own label).
+    ai_proposed: List[Selected] = Field(default_factory=list)
     gate: Gate = Field(default_factory=Gate)
 
 
 class SelfCorruption(BaseModel):
     applicable_signal_faults: List[Selected] = Field(default_factory=list)
+    # D1.2 / D3.4 — NOVEL signal-fault causes the AI proposes that are NOT in the
+    # signal-fault catalog (each provenance="ai_novel", carrying its own label).
+    ai_proposed: List[Selected] = Field(default_factory=list)
     gate: Gate = Field(default_factory=Gate)
 
 
@@ -159,6 +206,24 @@ def be_sig_id(cid: str, sigId: str, sfId: str) -> str:
     return f"BE:{cid}:{sigId}:{sfId}"
 
 
+# AI-NOVEL causes (D1.2) have no catalog id, so their stable id is derived from the
+# component (and signal, for a signal-scope cause) plus a slug of the proposed label.
+# The "NOVEL" segment + the extra slug field keep them unambiguous against the
+# catalog BE forms (BE:{cid}:{fmId} / BE:{cid}:{sigId}:{sfId}) so they round-trip
+# cleanly through merge_user_data + referential_integrity. The slug is the
+# failure_mode_id stamped on the node, so _expected_id re-derives the same id.
+def _novel_slug(label: str) -> str:
+    return "nv_" + re.sub(r"[^a-z0-9]+", "_", (label or "").lower()).strip("_")[:48]
+
+
+def be_novel_comp_id(cid: str, slug: str) -> str:
+    return f"BE:{cid}:NOVEL:{slug}"
+
+
+def be_novel_sig_id(cid: str, sigId: str, slug: str) -> str:
+    return f"BE:{cid}:{sigId}:NOVEL:{slug}"
+
+
 def ref_id(ownerCid: Optional[str], homeCid: str) -> str:
     return f"REF:{ownerCid}->{homeCid}"
 
@@ -204,13 +269,31 @@ def _feeder_of(graph: nx.DiGraph, comp_id: str, signal_name) -> Optional[str]:
 
 
 def build_fault_tree(top_event: dict, graph: "nx.DiGraph",
-                     components_by_id: dict, fm_by_comp: dict, analyses: dict) -> dict:
-    """Pure deterministic assembler — same signature as the old counter-based one
-    so `generate_for_top_event` is unchanged.
+                     components_by_id: dict, fm_by_comp: dict, analyses: dict,
+                     cutoff: float = CONFIDENCE_CUTOFF) -> dict:
+    """Pure deterministic assembler — back-compatible signature (the new `cutoff`
+    arg defaults to CONFIDENCE_CUTOFF so `generate_for_top_event` is unchanged).
 
-    Guarantees: same inputs → BYTE-IDENTICAL `{top_event_id, nodes}`;
-    `referential_integrity(result) == []`; every reference.ref resolves to a real
-    EVT node (never None); quantify.py / cutsets.py run unchanged.
+    Guarantees: same inputs (incl. `cutoff`) → BYTE-IDENTICAL `{top_event_id,
+    nodes}`; `referential_integrity(result) == []`; every reference.ref resolves to a
+    real EVT node (never None); quantify.py / cutsets.py run unchanged.
+
+    PRECISION SPLIT (D1.2 / D1.3): for each grouping node the candidate causes are
+    BOTH the catalog selections AND the AI-novel proposals. EVERY cause is persisted
+    as a basic event (demote-not-delete) under its grouping node — none is dropped.
+    Each basic event carries:
+      * confidence (the AI plausibility score),
+      * is_candidate = (confidence < cutoff)  — computed deterministically at
+        assembly; the renderer drawers a candidate, while a >= cutoff cause renders
+        live. (A user can override the AI default via review_status — see below.)
+      * review_status = "auto" (USER-OWNED, default; merge_user_data carries a user's
+        "promoted"/"dismissed" across regen by stable id). At assembly review_status
+        is always "auto" — a fresh build never asserts a user decision.
+      * provenance "ai" (catalog) | "ai_novel" (proposed); novel BEs also carry
+        is_novel + their own label.
+    Because nothing is discarded and the cutoff only sets is_candidate, the cutoff is
+    a pure view-time knob: changing it reshuffles live/candidate but never the node
+    set or ids, so determinism + referential integrity are unaffected.
     """
     tid = str(top_event["_id"])
     troot = top_id(tid)
@@ -246,6 +329,72 @@ def build_fault_tree(top_event: dict, graph: "nx.DiGraph",
             feeder = _feeder_of(graph, cid, sname)
             out.append((ia.signal_id, sname, feeder, ia.propagation.propagates, ia))
         return out
+
+    def _is_candidate(conf) -> bool:
+        """The live/candidate split (D1.3): a cause below the cutoff is demoted to the
+        candidate drawer. review_status is "auto" at build time, so the AI score alone
+        decides here; a user promote/dismiss is re-applied later by merge_user_data."""
+        try:
+            return float(conf) < cutoff
+        except (TypeError, ValueError):
+            return False
+
+    def _be_node(be_id, label, *, cid, sigId, fmId, scope, sel, novel=False) -> dict:
+        """One basic-event node. `sel` is the Selected cause it came from. EVERY cause
+        (catalog or ai_novel, above OR below the cutoff) becomes such a node — the
+        cutoff only sets is_candidate (demote-not-delete). review_status defaults to
+        the user-owned "auto"; the merge contract re-applies a user's promote/dismiss."""
+        node = {
+            "id": be_id,
+            "label": label,
+            "kind": "basic_event",
+            "component_id": cid,
+            "failure_mode_id": fmId,
+            "fault_scope": scope,
+            "confidence": sel.confidence,
+            "uncertain": sel.uncertain,
+            "is_candidate": _is_candidate(sel.confidence),
+            "review_status": "auto",          # USER-OWNED (default); preserved by merge
+            "rationale": sel.rationale,
+            "failure_rate": None,
+            "diagnostic": None,
+            "children": [],
+            "provenance": "ai_novel" if novel else "ai",
+        }
+        if novel:
+            node["is_novel"] = True
+        if sigId is not None:
+            node["signal_id"] = sigId
+        return node
+
+    def _component_causes(cid, ba):
+        """Deterministic, deduped (be_id, label, fmId, Selected, novel) list of ALL
+        component-error causes: catalog applicable_failure_modes (resolve label from
+        the catalog) + ai_proposed novel causes (own label, slug id). Sorted by the
+        stable be_id so the child order is byte-stable."""
+        out = {}
+        for s in ba.component_error.applicable_failure_modes:
+            be = be_comp_id(cid, s.id)
+            out[be] = (be, fm_name(cid, s.id), s.id, s, False)
+        for s in getattr(ba.component_error, "ai_proposed", None) or []:
+            slug = _novel_slug(s.label or s.id)
+            be = be_novel_comp_id(cid, slug)
+            out.setdefault(be, (be, s.label or s.id, slug, s, True))
+        return [out[k] for k in sorted(out)]
+
+    def _signal_causes(cid, sigId, sname, ia):
+        """Deterministic, deduped list of ALL signal-internal causes for one input:
+        catalog applicable_signal_faults + ai_proposed novel signal faults. Sorted by
+        the stable be_id."""
+        out = {}
+        for s in ia.self_corruption.applicable_signal_faults:
+            be = be_sig_id(cid, sigId, s.id)
+            out[be] = (be, f"{sname}: {sf_name.get(s.id, s.id)}", s.id, s, False)
+        for s in getattr(ia.self_corruption, "ai_proposed", None) or []:
+            slug = _novel_slug(s.label or s.id)
+            be = be_novel_sig_id(cid, sigId, slug)
+            out.setdefault(be, (be, f"{sname}: {s.label or s.id}", slug, s, True))
+        return [out[k] for k in sorted(out)]
 
     # ── single deterministic first-arrival DFS ────────────────────────────────
     # `expanded` tracks which feeder cids already own an EVT home. `path` is the set
@@ -311,8 +460,11 @@ def build_fault_tree(top_event: dict, graph: "nx.DiGraph",
         if not ba:
             return
 
-        # (1) component error grouping — BEs sorted by fmId
-        if ba.component_error.applicable_failure_modes:
+        # (1) component error grouping — catalog + ai_novel causes, sorted by be_id.
+        # The group renders when ANY cause exists (live or candidate); each cause is
+        # persisted as a basic event tagged is_candidate per the cutoff.
+        comp_causes = _component_causes(cid, ba)
+        if comp_causes:
             ce = ce_id(cid)
             nodes[ce] = {
                 "id": ce,
@@ -324,22 +476,9 @@ def build_fault_tree(top_event: dict, graph: "nx.DiGraph",
                 "provenance": "ai",
             }
             nodes[box]["children"].append(ce)
-            for s in sorted(ba.component_error.applicable_failure_modes, key=lambda x: x.id):
-                be = be_comp_id(cid, s.id)
-                nodes[be] = {
-                    "id": be,
-                    "label": fm_name(cid, s.id),
-                    "kind": "basic_event",
-                    "component_id": cid,
-                    "failure_mode_id": s.id,
-                    "fault_scope": "component",
-                    "confidence": s.confidence,
-                    "uncertain": s.uncertain,
-                    "failure_rate": None,
-                    "diagnostic": None,
-                    "children": [],
-                    "provenance": "ai",
-                }
+            for be, label, fmId, sel, novel in comp_causes:
+                nodes[be] = _be_node(be, label, cid=cid, sigId=None, fmId=fmId,
+                                     scope="component", sel=sel, novel=novel)
                 nodes[ce]["children"].append(be)
 
         # (2) per input signal — SIG nodes sorted by signal_id
@@ -357,9 +496,12 @@ def build_fault_tree(top_event: dict, graph: "nx.DiGraph",
             }
             nodes[box]["children"].append(se)
 
-            faults = ia.self_corruption.applicable_signal_faults
-            # (a) internal signal faults grouped under SINT — BEs sorted by sfId
-            if faults:
+            # (a) internal signal faults grouped under SINT — catalog + ai_novel,
+            # sorted by be_id. The SINT group renders when ANY cause exists (D3.4: the
+            # signal-internal scope reuses the SAME precision + novel + cutoff
+            # treatment as the component scope).
+            sig_causes = _signal_causes(cid, sigId, sname, ia)
+            if sig_causes:
                 internal = sint_id(cid, sigId)
                 nodes[internal] = {
                     "id": internal,
@@ -372,23 +514,9 @@ def build_fault_tree(top_event: dict, graph: "nx.DiGraph",
                     "provenance": "ai",
                 }
                 nodes[se]["children"].append(internal)
-                for s in sorted(faults, key=lambda x: x.id):
-                    be = be_sig_id(cid, sigId, s.id)
-                    nodes[be] = {
-                        "id": be,
-                        "label": f"{sname}: {sf_name.get(s.id, s.id)}",
-                        "kind": "basic_event",
-                        "component_id": cid,
-                        "signal_id": sigId,
-                        "failure_mode_id": s.id,
-                        "fault_scope": "signal",
-                        "confidence": s.confidence,
-                        "uncertain": s.uncertain,
-                        "failure_rate": None,
-                        "diagnostic": None,
-                        "children": [],
-                        "provenance": "ai",
-                    }
+                for be, label, fmId, sel, novel in sig_causes:
+                    nodes[be] = _be_node(be, label, cid=cid, sigId=sigId, fmId=fmId,
+                                         scope="signal", sel=sel, novel=novel)
                     nodes[internal]["children"].append(be)
 
             # (b) propagation to the upstream feeder (sibling of the internal node)
@@ -452,6 +580,15 @@ def merge_user_data(old_tree: dict, new_tree: dict) -> Tuple[dict, dict]:
                 if old.get(f) is not None:
                     node[f] = old.get(f)
                     touched = True
+            # review_status (D1.3) — USER-OWNED promote/dismiss, carried by stable id
+            # the SAME way as failure_rate. Only a non-default decision overrides the
+            # freshly-stamped "auto" (so an untouched cause follows the cutoff on regen,
+            # while a user's promote/dismiss survives). is_candidate is recomputed at
+            # assembly from confidence+cutoff and is NOT user-owned, so it is left as-is.
+            old_rs = old.get("review_status")
+            if old_rs in ("promoted", "dismissed"):
+                node["review_status"] = old_rs
+                touched = True
 
         # node-level inhibit conditioning probability
         if old.get("inhibit") is not None:
@@ -609,10 +746,13 @@ def _expected_id(node: dict) -> Optional[str]:
         return sig_id(cid, sigId)
     if kind == "signal_internal" and cid is not None and sigId is not None:
         return sint_id(cid, sigId)
+    # AI-novel BEs (D1.2) carry is_novel + the slug as failure_mode_id; their id has
+    # the dedicated NOVEL segment so it never collides with a catalog BE id.
+    novel = bool(node.get("is_novel"))
     if kind == "basic_event" and node.get("fault_scope") == "component" and cid is not None and fmId is not None:
-        return be_comp_id(cid, fmId)
+        return be_novel_comp_id(cid, fmId) if novel else be_comp_id(cid, fmId)
     if kind == "basic_event" and node.get("fault_scope") == "signal" and cid is not None and sigId is not None and fmId is not None:
-        return be_sig_id(cid, sigId, fmId)
+        return be_novel_sig_id(cid, sigId, fmId) if novel else be_sig_id(cid, sigId, fmId)
     if kind == "reference" and cid is not None:
         return ref_id(node.get("owner_id"), cid)
     return None

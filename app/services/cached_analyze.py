@@ -95,13 +95,17 @@ async def cached_input_analysis(db, analysis_id: str, top_event_id: str,
     signal_fault_modes}; `feeder` = the RESOLVED upstream feeder {id,name}|None (supplied
     by the caller / dirty-block runner). The fingerprint is computed with the CONSUMER
     `component` (REQUIRED by Chunk C — emit_input_analysis sends it to the AI, so a
-    consumer rename/retype must bust this green). The cache KEY carries the signal_id as
-    its piece_key, so each signal is isolated.
+    consumer rename/retype must bust this green) AND the EFFECTIVE signal-fault catalog
+    (`input_signal["signal_fault_modes"]`, D3.1 — the menu emit_input_analysis actually
+    sends to the AI). Threading the catalog into the fingerprint means a DB-catalog edit
+    (fta_signal_fault_catalog) busts this green instead of serving one computed against the
+    old menu. The cache KEY carries the signal_id as its piece_key, so each signal is isolated.
 
     HIT: return InputAnalysis.model_validate(cached) with NO AI call. MISS: call
     emit_input_analysis (which stamps signal_id server-side), store STATUS_OK, return it.
     """
-    fp = input_analysis_fingerprint(input_signal, feeder, hazard_ctx, component)
+    fp = input_analysis_fingerprint(input_signal, feeder, hazard_ctx, component,
+                                    input_signal.get("signal_fault_modes"))
     key = make_key(analysis_id, top_event_id, component["id"],
                    KIND_INPUT_ANALYSIS, input_signal["signal_id"])
 
@@ -137,6 +141,12 @@ async def cached_analyze_box(db, analysis_id: str, top_event_id: str, payload: d
     populate the AI payload, and here `feeder` is derived from exactly those two fields —
     so the feeder HASHED by cached_input_analysis is the feeder the AI actually sees (no
     drift).
+
+    CATALOG CONSISTENCY (D3.1): each input's `signal_fault_modes` is the EFFECTIVE per-call
+    signal-fault menu build_box_payload put on the payload (the DB catalog from
+    generation._load_signal_fault_catalog, or the hardcoded fallback). It is carried into
+    input_signal here and HASHED by cached_input_analysis — so the menu the green fingerprint
+    pins is exactly the menu the AI receives, and a DB-catalog edit busts the green.
 
     Concurrent cached_* calls touch DISTINCT cache keys (the yellow key has piece_kind
     component_error/piece_key ""; each green key carries its own signal_id), so the

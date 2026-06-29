@@ -14,7 +14,7 @@ from typing import List, Optional
 
 from bson import Binary, ObjectId
 from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.auth import verify_supabase_token
 from app.db import get_database
@@ -31,9 +31,22 @@ class Signal(BaseModel):
 
 
 class OutputSignal(BaseModel):
+    # `connectsTo` was removed (D4.2): the graph is now derived from signal-name
+    # matching (see services/graph.py), so an explicit downstream link is no longer
+    # part of the model. We stay tolerant of legacy stored docs — a lingering
+    # `connectsTo` field is ignored on read rather than rejected.
+    model_config = ConfigDict(extra="ignore")
+
     id: str
     name: str = ""
-    connectsTo: List[str] = Field(default_factory=list)  # downstream component ids
+
+
+class FailureMode(BaseModel):
+    # Mirrors the `component_types` DB shape ({name, description?, causes?}); these
+    # are the project-local, editable candidate causes the AI scores (Topic 1/D4.3).
+    name: str
+    description: Optional[str] = None
+    causes: List[str] = Field(default_factory=list)
 
 
 class Component(BaseModel):
@@ -42,6 +55,7 @@ class Component(BaseModel):
     type: str = ""
     inputs: List[Signal] = Field(default_factory=list)
     outputs: List[OutputSignal] = Field(default_factory=list)
+    failureModes: List[FailureMode] = Field(default_factory=list)
 
 
 class ArchitecturePayload(BaseModel):
@@ -228,8 +242,20 @@ async def extract_from_diagram(analysis_id: str, user: dict = Depends(verify_sup
 
 @router.get("/component-types")
 async def list_component_types(user: dict = Depends(verify_supabase_token)):
-    """Read the shared component-type catalog (populates the type dropdown)."""
+    """Read the shared component-type catalog (populates the type dropdown).
+
+    Unlike the FMEA list endpoint (which trims `failureModes` for its summary view),
+    the FTA side reads `component_types` directly and needs the per-type failure
+    modes so Tab 1 can pre-fill a component's project-local `failureModes` on type
+    selection (D4.3 / OI-4.2). We return them here, with `causes` included.
+    """
     db = await get_database()
-    cursor = db.component_types.find({}, {"_id": 0, "typeName": 1, "description": 1})
+    cursor = db.component_types.find(
+        {}, {"_id": 0, "typeName": 1, "description": 1, "failureModes": 1}
+    )
     types = await cursor.to_list(None)
+    # Defensive default: a type doc with no failureModes returns an empty list so
+    # the frontend can rely on the field being present.
+    for t in types:
+        t.setdefault("failureModes", [])
     return {"component_types": types, "total": len(types)}

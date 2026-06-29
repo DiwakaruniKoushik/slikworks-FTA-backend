@@ -63,19 +63,24 @@ _TOOL = {
 
 SYSTEM_PROMPT = """You are a fault-tree analysis (FTA) engine for automotive functional safety (ISO 26262).
 You are given ONE component, the hazard we are explaining, the component's own failure modes, and for each
-input signal the upstream feeder + a signal-fault catalog. Reason about THIS component only.
+input signal the upstream feeder + a signal-fault catalog. Reason about THIS component only. Your job is
+PRECISION, not recall: judge how plausibly each candidate cause produces THIS specific top event.
 
-1. COMPONENT ERROR: from `component_failure_modes`, select EVERY mode that could, on its own, make this
-   component contribute to the hazard. Choose ONLY from the provided ids.
-2. PER INPUT SIGNAL: (a) from `signal_fault_modes` select corruptions of that signal that could contribute;
-   (b) decide whether the problem can PROPAGATE from the upstream feeder (propagates = yes | no | uncertain).
+1. COMPONENT ERROR: for each mode in `component_failure_modes`, return it in applicable_failure_modes with a
+   confidence in [0,1] for how plausibly THAT mode, on its own, makes this component contribute to the hazard.
+   Reserve high scores (>= 0.85) for genuinely plausible direct contributors; do not pad. Use the provided ids
+   for catalog selections. In ai_proposed, add any NOVEL component causes NOT in the catalog (each with a
+   `label`, confidence, rationale), or leave it empty.
+2. PER INPUT SIGNAL: (a) in self_corruption, score corruptions of the SIGNAL LINK itself (EMI/short/open/
+   offset/stuck on the wire) from `signal_fault_modes`, and add NOVEL link corruptions in ai_proposed. Do NOT
+   restate "the producer itself failed" here — that is handled by propagation (no double-count). (b) decide
+   whether the problem can PROPAGATE from the upstream feeder (propagates = yes | no | uncertain).
 3. GATES: choose the gate that reflects what is NEEDED for the contribution — OR (any one suffices),
    AND (several together), or PRIORITY_AND (a specific order). Use ONLY these three gate types. Set
    node_gate (combining component-error + the inputs) and every sub-gate.
 
-Bias toward RECALL: if unsure, INCLUDE the cause with uncertain=true and a low confidence — never silently
-drop a possible cause. Return ONLY ids that were provided. Give confidence in [0,1] and a one-line rationale.
-Always call the emit_fault_analysis tool."""
+Give every cause a one-line rationale. The confidence you assign is USED downstream (high renders live, low is
+filed as a reviewable candidate), so score honestly. Always call the emit_fault_analysis tool."""
 
 
 # ── per-piece tools + thin focused prompts (P2-T1, design §1.1) ──────────────--
@@ -91,13 +96,23 @@ _TOOL_CE = {
     "input_schema": ComponentError.model_json_schema(),
 }
 SYSTEM_PROMPT_CE = """You are a fault-tree analysis (FTA) engine for automotive functional safety (ISO 26262).
-You are given ONE component, the hazard we are explaining, and the component's OWN failure modes. From
-`component_failure_modes`, select EVERY mode that could, on its own, make this component contribute to the
-hazard. Choose ONLY from the provided ids. Choose the component-error gate — OR (any one suffices),
-AND (several together), or PRIORITY_AND (a specific order). Use ONLY these three gate types.
+You are given ONE component, the hazard we are explaining, and the component's OWN failure modes. Your job is
+PRECISION, not recall: judge how PLAUSIBLY each candidate cause, on its own, produces THIS specific top event.
 
-Bias toward RECALL: if unsure, INCLUDE the mode with uncertain=true and a low confidence — never silently
-drop a possible cause. Give confidence in [0,1] and a one-line rationale. Always call the
+1. SCORE THE CATALOG. For each mode in `component_failure_modes`, return it in applicable_failure_modes with a
+   confidence in [0,1] that expresses how plausibly THAT mode directly makes this component contribute to THIS
+   top event. Reserve high scores (>= 0.85) for genuinely plausible direct contributors; give an implausible or
+   only-loosely-related mode a low score. Do NOT inflate scores to "be safe" and do NOT pad the list — a wrong
+   high score is worse than a low one (the analyst reviews everything below the cutoff). Use the provided ids
+   only for these catalog selections.
+2. PROPOSE NOVEL CAUSES. In ai_proposed, list any ADDITIONAL causes NOT in `component_failure_modes` that you
+   believe could plausibly produce this top event, each with a short `label`, a confidence in [0,1], and a
+   one-line rationale. Leave it empty if you have none. (Do not restate catalog modes here.)
+3. GATE. Choose the component-error gate — OR (any one suffices), AND (several together), or PRIORITY_AND (a
+   specific order). Use ONLY these three gate types.
+
+Give every cause a one-line rationale. The confidence you assign is USED downstream (a high-confidence cause
+renders live; a low one is filed as a reviewable candidate), so score honestly. Always call the
 emit_component_error tool."""
 
 # GREEN — one input signal. Depends ONLY on that signal + its resolved feeder + the
@@ -109,16 +124,33 @@ _TOOL_IA = {
     "input_schema": InputAnalysis.model_json_schema(),
 }
 SYSTEM_PROMPT_IA = """You are a fault-tree analysis (FTA) engine for automotive functional safety (ISO 26262).
-You are given ONE component and ONE of its input signals, the upstream feeder that drives it, and a
-signal-fault catalog. Reason about THIS one input only.
-(a) From `signal_fault_modes` select corruptions of THIS signal that could contribute to the hazard.
-(b) Decide whether the problem can PROPAGATE from the upstream feeder (propagates = yes | no | uncertain).
-Choose the per-input gate — OR (any one suffices), AND (several together), or PRIORITY_AND (a specific
-order). Use ONLY these three gate types.
+You are given ONE input signal of ONE component and its full context: the CONSUMING component {name,type} that
+reads the signal, the PRODUCING (upstream feeder) component {name,type} that drives it, the signal name, the
+hazard we are explaining, and a signal-fault catalog. Reason about THIS one input link only. Your job is
+PRECISION, not recall: judge how plausibly each candidate fault produces THIS specific top event.
 
-Bias toward RECALL: if unsure, INCLUDE the cause with uncertain=true and a low confidence — never silently
-drop a possible cause. Return ONLY ids that were provided. Give confidence in [0,1] and a one-line
-rationale. Always call the emit_input_analysis tool."""
+SCOPE — internal signal corruption vs propagation (do NOT double-count):
+  * self_corruption is for INTRINSIC corruption of the link/transmission itself between producer and consumer
+    — EMI/noise on the wire, a short, an open/disconnect, a stuck/frozen line, an offset/drift introduced on
+    the channel. These are faults of the SIGNAL PATH, independent of the producer being healthy.
+  * The PRODUCER ITSELF failing (it computes/outputs the wrong value) is NOT a self_corruption fault — that is
+    handled by PROPAGATION, which recurses into the producer's own component box. Do not restate "the producer
+    failed" as a signal-internal fault; that would double-count it.
+
+1. SCORE THE CATALOG. For each fault in `signal_fault_modes`, return it in applicable_signal_faults with a
+   confidence in [0,1] for how plausibly THAT intrinsic link corruption contributes to THIS top event. Reserve
+   high scores (>= 0.85) for genuinely plausible faults; score an implausible one low. Use the provided ids
+   only for these catalog selections; do not pad the list.
+2. PROPOSE NOVEL CAUSES. In ai_proposed, list any ADDITIONAL intrinsic-link corruptions NOT in
+   `signal_fault_modes` that you believe could plausibly produce this top event, each with a short `label`, a
+   confidence in [0,1], and a one-line rationale. Leave it empty if you have none.
+3. PROPAGATION. Decide whether the problem can PROPAGATE from the upstream producer (propagates = yes | no |
+   uncertain).
+4. GATE. Choose the per-input gate — OR (any one suffices), AND (several together), or PRIORITY_AND (a specific
+   order). Use ONLY these three gate types.
+
+Give every cause a one-line rationale. The confidence you assign is USED downstream (high renders live, low is
+filed as a reviewable candidate), so score honestly. Always call the emit_input_analysis tool."""
 
 # node_gate — the only piece that sees yellow + greens together. Combines the
 # component-error + per-input branches. Defaults deterministically to OR; the AI may
@@ -186,8 +218,10 @@ async def emit_input_analysis(component: dict, input_signal: dict, hazard_ctx: d
     Depends ONLY on that signal + its resolved feeder + the catalog + hazard_ctx.
 
     `input_signal` = {signal_id, signal_name, from_component_id, from_component_name,
-    signal_fault_modes}. The returned InputAnalysis.signal_id is stamped SERVER-SIDE
-    from the given signal (it is required, and must never be trusted to the model)."""
+    from_component_type, signal_fault_modes}. The CONSUMING component {id,name,type} is
+    `component`; the PRODUCING (feeder) component {name,type} is the from_component_*
+    fields (D3.3). The returned InputAnalysis.signal_id is stamped SERVER-SIDE from the
+    given signal (it is required, and must never be trusted to the model)."""
     sig_id = input_signal["signal_id"]
     payload = {
         "component": {
@@ -199,8 +233,11 @@ async def emit_input_analysis(component: dict, input_signal: dict, hazard_ctx: d
         "input": {
             "signal_id": sig_id,
             "signal_name": input_signal.get("signal_name", ""),
+            # PRODUCING (feeder) component {name,type} — D3.3 enrichment so the IA
+            # prompt sees both signal endpoints + their types.
             "from_component_id": input_signal.get("from_component_id"),
             "from_component_name": input_signal.get("from_component_name"),
+            "from_component_type": input_signal.get("from_component_type"),
             "signal_fault_modes": input_signal.get("signal_fault_modes", SIGNAL_FAULT_CATALOG),
         },
         "hazard_context": hazard_ctx,
@@ -348,17 +385,33 @@ async def analyze_box(payload: dict, use_gate_ai: bool = False) -> BoxAnalysis:
 # payload builder share one implementation.
 
 
-def build_box_payload(graph, comp_id, components_by_id, fm_by_comp, hazard_ctx) -> dict:
+def build_box_payload(graph, comp_id, components_by_id, fm_by_comp, hazard_ctx,
+                      signal_fault_catalog=None) -> dict:
+    """Assemble the per-box AI payload from the architecture graph.
+
+    `signal_fault_catalog` (D3.1) is the candidate signal-fault menu fed to each
+    input's analysis. It defaults to the hardcoded SIGNAL_FAULT_CATALOG so existing
+    callers (e.g. regen_service) are unchanged; `generate_for_top_event` passes the
+    DB-backed catalog (`fta_signal_fault_catalog`, falling back to the same constant),
+    so behavior is identical until the collection's contents diverge.
+
+    Each input dict carries BOTH endpoints + their types (D3.3): the CONSUMING
+    component is on the top-level `component`, and the PRODUCING (feeder) component's
+    {name,type} is added here as from_component_name / from_component_type so the IA
+    prompt can reason about the actual signal context."""
+    catalog = signal_fault_catalog if signal_fault_catalog is not None else SIGNAL_FAULT_CATALOG
     c = components_by_id[comp_id]
     inputs = []
     for inp in c.get("inputs", []) or []:
         feeder = _feeder_of(graph, comp_id, inp.get("name"))
+        feeder_comp = components_by_id.get(feeder, {}) if feeder else {}
         inputs.append({
             "signal_id": inp.get("id"),
             "signal_name": inp.get("name", ""),
             "from_component_id": feeder,
-            "from_component_name": components_by_id.get(feeder, {}).get("name", "") if feeder else None,
-            "signal_fault_modes": SIGNAL_FAULT_CATALOG,
+            "from_component_name": feeder_comp.get("name", "") if feeder else None,
+            "from_component_type": feeder_comp.get("type", "") if feeder else None,
+            "signal_fault_modes": catalog,
         })
     return {
         "component": {"id": comp_id, "name": c.get("name", comp_id), "type": c.get("type", "")},
@@ -377,12 +430,40 @@ def build_box_payload(graph, comp_id, components_by_id, fm_by_comp, hazard_ctx) 
 
 
 # ── orchestration ───────────────────────────────────────────────────────────--
+# The FTA-OWNED signal-fault catalog collection (D3.1). Seeded by
+# scripts/populate_signal_fault_catalog.py with the 8 dummy faults that equal the
+# hardcoded SIGNAL_FAULT_CATALOG, so the runtime read is a zero-behavior-change
+# cutover until the collection's contents are edited. No other service reads it.
+SIGNAL_FAULT_CATALOG_COLLECTION = "fta_signal_fault_catalog"
+
+
 async def _load_fm_catalog(db) -> Dict[str, list]:
     out: Dict[str, list] = {}
     async for d in db.component_types.find({}, {"typeName": 1, "failureModes": 1}):
         if d.get("typeName"):
             out[d["typeName"]] = d.get("failureModes") or []
     return out
+
+
+async def _load_signal_fault_catalog(db) -> List[dict]:
+    """Read the global signal-fault menu from `fta_signal_fault_catalog` (D3.1),
+    reduced to the [{id,name}] shape the AI payload + assembler expect. FALLS BACK to
+    the hardcoded SIGNAL_FAULT_CATALOG when the collection is absent/empty (fresh DB,
+    or the seed script has not run), so generation never loses its candidate menu.
+    Results are sorted by id for a deterministic payload."""
+    out: List[dict] = []
+    try:
+        cursor = getattr(db, SIGNAL_FAULT_CATALOG_COLLECTION).find(
+            {}, {"id": 1, "name": 1, "_id": 0}
+        )
+        async for d in cursor:
+            fid = d.get("id")
+            if fid:
+                out.append({"id": str(fid), "name": str(d.get("name", ""))})
+    except Exception:
+        out = []
+    out.sort(key=lambda m: m["id"])
+    return out or [dict(m) for m in SIGNAL_FAULT_CATALOG]
 
 
 async def generate_for_top_event(db, analysis: dict, components: List[dict], top_event: dict,
@@ -411,6 +492,7 @@ async def generate_for_top_event(db, analysis: dict, components: List[dict], top
 
     catalog_map = await _load_fm_catalog(db)
     fm_by_comp = {cid: failure_modes_for(components_by_id[cid], catalog_map) for cid in components_by_id}
+    signal_fault_catalog = await _load_signal_fault_catalog(db)
 
     scenario = top_event.get("scenario") or {}
     hazard_ctx = {
@@ -432,7 +514,8 @@ async def generate_for_top_event(db, analysis: dict, components: List[dict], top
     async def _one(cid):
         async with sem:
             try:
-                ba = await box_analyzer(build_box_payload(graph, cid, components_by_id, fm_by_comp, hazard_ctx))
+                ba = await box_analyzer(build_box_payload(
+                    graph, cid, components_by_id, fm_by_comp, hazard_ctx, signal_fault_catalog))
                 if not isinstance(ba, BoxAnalysis):
                     ba = BoxAnalysis.model_validate(ba)
                 return cid, ba

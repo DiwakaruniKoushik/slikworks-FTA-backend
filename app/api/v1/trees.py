@@ -24,7 +24,7 @@ from app.auth import verify_supabase_token
 from app.db import get_database
 from app.services.arch_diff import arch_revision
 from app.services.audit import list_changes, record_change
-from app.services.assemble import failure_modes_for
+from app.services.assemble import failure_modes_for, referential_integrity
 from app.services.cutsets import enumerate_cut_sets
 from app.services.generation import _load_fm_catalog
 from app.services.graphviz_export import to_dot, to_svg
@@ -140,10 +140,23 @@ async def save_tree(
     Optimistic concurrency: when `base_rev` is supplied, the write is a
     compare-and-swap on that rev (409 "stale - reload" on mismatch). When omitted
     the write is unconditional (lost-update risk accepted).
+
+    Integrity backstop (D2.3): the tree is validated with `referential_integrity`
+    BEFORE the CAS write / audit. A tree with problems (dangling child/ref, missing
+    top, id mismatch) is REJECTED with 422 — never silently repaired (a safety tool
+    must not mutate a reviewer's tree), and the doc/rev/audit are left untouched.
     """
     db = await get_database()
     existing = await _get_tree_doc(db, analysis_id, top_event_id)
     tree = data.tree
+    # Defense in depth: refuse to persist a tree that would dangle (the quantifier
+    # treats a dangling ref as zero-probability — silently under-estimating risk).
+    problems = referential_integrity(tree)
+    if problems:
+        raise HTTPException(
+            status_code=422,
+            detail={"error": "referential_integrity", "problems": problems},
+        )
     now = datetime.now(timezone.utc)
     set_fields = {
         "tree": tree, "node_count": len(tree.get("nodes", {})), "edited": True,
